@@ -36,6 +36,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub account: Option<String>,
 
+    /// Explicit API key override (also read from DW_API_KEY).
+    #[arg(long, global = true, env = "DW_API_KEY", hide_env_values = true)]
+    pub api_key: Option<String>,
+
+    /// Override both server URLs and the OAuth base URL (also read from DW_BASE_URL).
+    #[arg(long, global = true, env = "DW_BASE_URL")]
+    pub base_url: Option<String>,
+
     /// Override both server URLs (inference + admin) to point to a single host.
     #[arg(long, global = true)]
     pub server: Option<String>,
@@ -56,6 +64,10 @@ pub enum Commands {
 
     /// Remove stored credentials.
     Logout(LogoutArgs),
+
+    /// Dynamic credentials and authentication status for coding harnesses.
+    #[command(subcommand)]
+    Auth(AuthCommands),
 
     /// Show the currently authenticated user.
     Whoami,
@@ -119,9 +131,13 @@ pub enum Commands {
 
 #[derive(clap::Args)]
 pub struct LoginArgs {
-    /// Authenticate with an API key instead of browser flow.
+    /// Use RFC 8628 device authorization instead of a loopback callback.
     #[arg(long)]
-    pub api_key: Option<String>,
+    pub device: bool,
+
+    /// Do not launch a browser; print the verification URL instead.
+    #[arg(long)]
+    pub no_browser: bool,
 
     /// Login within an organization context.
     #[arg(long)]
@@ -130,6 +146,21 @@ pub struct LoginArgs {
     /// Custom name for this account (overrides auto-generated name).
     #[arg(long, value_name = "NAME")]
     pub r#as: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum AuthCommands {
+    /// Print exactly one usable API credential to stdout for coding harnesses.
+    Token(AuthTokenArgs),
+    /// Show the selected account, auth mode, billing org, and token expiry.
+    Status,
+}
+
+#[derive(clap::Args)]
+pub struct AuthTokenArgs {
+    /// Refresh when the cached token has less than this many seconds remaining.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(i64).range(0..))]
+    pub min_ttl: i64,
 }
 
 #[derive(clap::Args)]

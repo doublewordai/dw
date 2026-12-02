@@ -19,3 +19,9 @@ uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 bytes = "1"
+base64 = "0.22"
+rand = "0.9"
+sha2 = "0.10"
+
+[dev-dependencies]
+wiremock = "0.6"

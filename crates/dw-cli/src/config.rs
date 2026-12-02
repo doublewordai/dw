@@ -111,7 +111,10 @@ pub struct Credentials {
 }
 
 /// A stored account (personal or org-scoped).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Fields added for OAuth are optional/defaulted so credentials written by
+/// older versions continue to load without migration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Account {
     #[serde(default)]
     pub display_name: String,
@@ -119,6 +122,9 @@ pub struct Account {
     pub user_id: String,
     #[serde(default)]
     pub email: String,
+    /// Legacy single-key credential. Existing files used `inference_key` instead.
+    #[serde(default)]
+    pub api_key: String,
     #[serde(default)]
     pub inference_key: Option<String>,
     #[serde(default)]
@@ -127,6 +133,23 @@ pub struct Account {
     pub platform_key: Option<String>,
     #[serde(default)]
     pub platform_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    /// Access-token expiry as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// OAuth/admin base URL used for refresh and revocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional per-account inference URL, primarily for development servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_base_url: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
     /// "personal" or "organization"
@@ -136,6 +159,10 @@ pub struct Account {
     #[serde(default)]
     pub org_name: Option<String>,
 }
+
+/// Descriptive alias for consumers that refer to the credentials schema type.
+#[allow(dead_code)]
+pub type AccountCredentials = Account;
 
 fn default_account_type() -> String {
     "personal".to_string()
@@ -198,22 +225,43 @@ pub fn load_credentials() -> Credentials {
     load_toml_file(&path).unwrap_or_default()
 }
 
-/// Save credentials to ~/.dw/credentials.toml with restricted permissions.
+/// Save credentials atomically with owner-only permissions.
+///
+/// Readers either see the previous complete TOML document or the new one,
+/// never a partially-written file while a rotated token is being persisted.
 pub fn save_credentials(creds: &Credentials) -> std::io::Result<()> {
     let dir = ensure_config_dir()?;
     let path = dir.join("credentials.toml");
+    let temp_path = dir.join(format!(".credentials.toml.tmp.{}", std::process::id()));
     let contents = toml::to_string_pretty(creds)
         .map_err(|e| std::io::Error::other(format!("TOML serialize error: {e}")))?;
-    std::fs::write(&path, &contents)?;
 
-    // Set file permissions to 0600 (owner read/write only)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, &path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-
-    Ok(())
+    result
 }
 
 /// Resolve the active account from CLI flag, config, or error.
@@ -281,14 +329,16 @@ pub fn build_client(
     let ai_base_url = overrides
         .ai
         .or(overrides.both)
-        .map(|s| s.to_string())
+        .map(str::to_string)
+        .or_else(|| account.ai_base_url.clone())
         .unwrap_or(servers.ai);
 
-    // --server-admin > --server > config > default
+    // --server-admin > --server/--base-url > account > config > default
     let admin_base_url = overrides
         .admin
         .or(overrides.both)
-        .map(|s| s.to_string())
+        .map(str::to_string)
+        .or_else(|| account.base_url.clone())
         .unwrap_or(servers.admin);
 
     let client_config = config.client.as_ref().cloned().unwrap_or_default();
@@ -304,7 +354,12 @@ pub fn build_client(
         ))
         .max_retries(client_config.max_retries);
 
-    if let Some(ref key) = account.inference_key {
+    if let Some(key) = account
+        .inference_key
+        .as_ref()
+        .filter(|key| !key.is_empty())
+        .or_else(|| (!account.api_key.is_empty()).then_some(&account.api_key))
+    {
         builder = builder.inference_key(key.clone());
     }
     if let Some(ref key) = account.platform_key {
@@ -312,6 +367,21 @@ pub fn build_client(
     }
 
     dw_client::DwClient::new(builder.build())
+}
+
+/// Resolve the OAuth/admin base URL with the same precedence as client creation.
+pub fn oauth_base_url(
+    account: Option<&Account>,
+    config: &Config,
+    base_url_override: Option<&str>,
+) -> String {
+    base_url_override
+        .map(str::to_string)
+        .or_else(|| account.and_then(|a| a.base_url.clone()))
+        .or_else(|| config.servers.as_ref().map(|s| s.admin.clone()))
+        .unwrap_or_else(default_admin_url)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -322,5 +392,48 @@ fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
             eprintln!("Warning: could not parse {}: {}", path.display(), e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_credentials_deserialize_without_oauth_fields() {
+        let credentials: Credentials = toml::from_str(
+            r#"
+[accounts.default]
+display_name = "Legacy"
+user_id = "33333333-3333-3333-3333-333333333333"
+email = "jane@example.com"
+inference_key = "sk-legacy"
+account_type = "personal"
+"#,
+        )
+        .unwrap();
+        let account = &credentials.accounts["default"];
+        assert!(account.api_key.is_empty());
+        assert_eq!(account.inference_key.as_deref(), Some("sk-legacy"));
+        assert_eq!(account.auth_mode, None);
+        assert_eq!(account.refresh_token, None);
+        assert_eq!(account.access_token_expires_at, None);
+    }
+
+    #[test]
+    fn access_token_expiry_round_trips() {
+        let account: Account = toml::from_str(
+            r#"
+auth_mode = "oauth"
+access_token = "eyJ.test.token"
+access_token_expires_at = 1764603300
+refresh_token = "dwr_test"
+"#,
+        )
+        .unwrap();
+        assert_eq!(account.access_token_expires_at, Some(1764603300));
+        let encoded = toml::to_string(&account).unwrap();
+        assert!(encoded.contains("access_token_expires_at = 1764603300"));
+        assert!(!encoded.contains("platform_key ="));
     }
 }

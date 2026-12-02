@@ -6,8 +6,8 @@ mod output;
 
 use clap::Parser;
 use cli::{
-    AccountCommands, BatchCommands, Commands, ConfigCommands, ExampleCommands, FileCommands,
-    KeyCommands, ModelCommands, ProjectCommands, WebhookCommands,
+    AccountCommands, AuthCommands, BatchCommands, Commands, ConfigCommands, ExampleCommands,
+    FileCommands, KeyCommands, ModelCommands, ProjectCommands, WebhookCommands,
 };
 use config::{ServerOverrides, build_client, load_config, load_credentials, resolve_account};
 use output::OutputFormat;
@@ -57,18 +57,45 @@ async fn run() -> anyhow::Result<()> {
 
     let format = cli.output.unwrap_or_else(OutputFormat::default_for_stdout);
 
+    let api_key_override = cli.api_key.clone();
+    let base_url_override = cli
+        .base_url
+        .as_deref()
+        .or(cli.server_admin.as_deref())
+        .or(cli.server.as_deref());
     let server_overrides = ServerOverrides {
-        both: cli.server.as_deref(),
+        both: cli.base_url.as_deref().or(cli.server.as_deref()),
         ai: cli.server_ai.as_deref(),
         admin: cli.server_admin.as_deref(),
     };
 
     match cli.command {
         // --- Auth commands (don't require existing credentials) ---
-        Commands::Login(args) => commands::auth::login(&args, &mut config, &mut credentials).await,
-        Commands::Logout(args) => {
-            commands::auth::logout(&args, &mut config, &mut credentials).await
+        Commands::Login(args) => {
+            commands::auth::login(
+                &args,
+                &mut config,
+                &mut credentials,
+                api_key_override.as_deref(),
+                base_url_override,
+            )
+            .await
         }
+        Commands::Logout(args) => {
+            commands::auth::logout(&args, &mut config, &mut credentials, base_url_override).await
+        }
+        Commands::Auth(subcmd) => match subcmd {
+            AuthCommands::Token(args) => {
+                commands::auth::auth_token(
+                    cli.account.as_deref(),
+                    args.min_ttl,
+                    base_url_override,
+                    api_key_override.as_deref(),
+                )
+                .await
+            }
+            AuthCommands::Status => commands::auth::auth_status(cli.account.as_deref(), format),
+        },
         Commands::Completions(args) => {
             use clap::CommandFactory;
             let mut cmd = cli::Cli::command();
@@ -163,10 +190,23 @@ async fn run() -> anyhow::Result<()> {
         // --- Commands requiring authentication ---
         cmd => {
             maybe_show_welcome(&credentials);
-            let (_account_name, account) =
+            let (account_name, account) =
                 resolve_account(cli.account.as_deref(), &config, &credentials)
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
-            let account = account.clone();
+            let account_name = account_name.to_string();
+            let mut account = account.clone();
+            if let Some(api_key) = api_key_override {
+                account.inference_key = Some(api_key.clone());
+                account.platform_key = Some(api_key);
+            } else if account.auth_mode.as_deref() == Some("oauth") {
+                let token =
+                    commands::auth::ensure_valid_oauth_token(&account_name, 60, base_url_override)
+                        .await?;
+                account.access_token = Some(token.clone());
+                account.inference_key = Some(token.clone());
+                account.platform_key = Some(token.clone());
+                account.api_key = token;
+            }
             let client = build_client(&account, &config, &server_overrides)?;
             let client_cfg = config.client.clone().unwrap_or_default();
             let poll_interval = client_cfg.effective_poll_interval();
@@ -335,6 +375,7 @@ async fn run() -> anyhow::Result<()> {
                 // These are handled above and won't reach here
                 Commands::Login(_)
                 | Commands::Logout(_)
+                | Commands::Auth(_)
                 | Commands::Account(_)
                 | Commands::Config(_)
                 | Commands::Examples(_)
