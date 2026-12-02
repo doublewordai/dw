@@ -16,6 +16,12 @@ pub async fn login(
     api_key: Option<&str>,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<()> {
+    if args.device && args.org.is_some() {
+        anyhow::bail!(
+            "--org cannot be used with --device; select the organization in your browser when approving the device code."
+        );
+    }
+
     if let Some(api_key) = api_key {
         return login_with_key(api_key, config, base_url_override).await;
     }
@@ -182,12 +188,17 @@ async fn wait_for_authorization_code_loop(
 
         match parse_callback(path, expected_state) {
             Ok(code) => {
-                send_response(
+                if let Err(err) = send_response(
                     &mut stream,
                     "200 OK",
                     "Authentication successful! You can close this tab.",
                 )
-                .await?;
+                .await
+                {
+                    tracing::debug!(
+                        "Failed to send loopback OAuth success page after receiving valid code: {err}"
+                    );
+                }
                 return Ok(code);
             }
             Err(CallbackError::Retryable(_)) => {

@@ -414,6 +414,7 @@ pub fn build_client(
     account: &Account,
     config: &Config,
     overrides: &ServerOverrides,
+    token_provider: Option<std::sync::Arc<dyn dw_client::TokenProvider>>,
 ) -> Result<dw_client::DwClient, dw_client::DwError> {
     let servers = config.servers.as_ref().cloned().unwrap_or_default();
 
@@ -456,6 +457,9 @@ pub fn build_client(
     }
     if let Some(ref key) = account.platform_key {
         builder = builder.platform_key(key.clone());
+    }
+    if let Some(provider) = token_provider {
+        builder = builder.token_provider(provider);
     }
 
     dw_client::DwClient::new(builder.build())

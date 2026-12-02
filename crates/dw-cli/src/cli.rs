@@ -113,7 +113,7 @@ pub enum Commands {
     Examples(ExampleCommands),
 
     /// Run project steps defined in dw.toml.
-    #[command(subcommand)]
+    #[command(subcommand, after_help = PROJECT_AFTER_HELP)]
     Project(ProjectCommands),
 
     /// Update dw to the latest release.
@@ -126,6 +126,12 @@ pub enum Commands {
     /// Generate shell completions.
     Completions(CompletionsArgs),
 }
+
+const PROJECT_AFTER_HELP: &str = "\
+OAuth access tokens:
+  DOUBLEWORD_API_KEY is a 15-minute access token for OAuth accounts;
+  run-all refreshes it before each step. A single child step running longer
+  than 15 minutes should invoke `dw auth token` dynamically for a fresh token.";
 
 // --- Login / Logout ---
 
@@ -140,7 +146,7 @@ pub struct LoginArgs {
     pub no_browser: bool,
 
     /// Login within an organization context.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "device")]
     pub org: Option<String>,
 
     /// Custom name for this account (overrides auto-generated name).
@@ -681,6 +687,9 @@ pub enum ProjectCommands {
     /// Run project setup (e.g. install dependencies).
     Setup,
     /// Run a named project step from dw.toml.
+    ///
+    /// For OAuth accounts, DOUBLEWORD_API_KEY is a 15-minute access token.
+    /// Longer-running child steps should invoke `dw auth token` dynamically.
     Run {
         /// Step name (e.g. "prepare", "analyze").
         step: String,
@@ -689,6 +698,9 @@ pub enum ProjectCommands {
         args: Vec<String>,
     },
     /// Run all workflow steps sequentially (skips `dw project setup`).
+    ///
+    /// Refreshes the 15-minute OAuth DOUBLEWORD_API_KEY before each step.
+    /// A child step running over 15 minutes should invoke `dw auth token`.
     RunAll {
         /// Start from step N (1-indexed, skips earlier steps).
         #[arg(long, default_value = "1")]

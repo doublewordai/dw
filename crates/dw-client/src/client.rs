@@ -1,18 +1,28 @@
 use crate::error::DwError;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use std::sync::Arc;
 use std::time::Duration;
 
 const DEFAULT_AI_BASE_URL: &str = "https://api.doubleword.ai";
 const DEFAULT_ADMIN_BASE_URL: &str = "https://app.doubleword.ai";
 const USER_AGENT: &str = "dw-cli";
+const INTERNAL_SURFACE_HEADER: &str = "x-dw-internal-surface";
 
 /// Which API surface an endpoint targets.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiSurface {
     /// AI/inference endpoints at api.doubleword.ai (/ai/v1/*)
     Ai,
     /// Admin/management endpoints at app.doubleword.ai (/admin/api/v1/*)
     Admin,
+}
+
+/// Supplies a current bearer token immediately before a request is sent.
+pub trait TokenProvider: Send + Sync + std::fmt::Debug {
+    fn bearer_token<'a>(
+        &'a self,
+        surface: ApiSurface,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, DwError>> + Send + 'a>>;
 }
 
 /// Configuration for the Doubleword API client.
@@ -30,6 +40,7 @@ pub struct DwClientConfig {
     pub(crate) admin_base_url: String,
     pub(crate) inference_key: Option<String>,
     pub(crate) platform_key: Option<String>,
+    pub(crate) token_provider: Option<Arc<dyn TokenProvider>>,
     pub(crate) cli_version: String,
     pub(crate) timeout: Duration,
     pub(crate) connect_timeout: Duration,
@@ -50,6 +61,7 @@ pub struct DwClientConfigBuilder {
     admin_base_url: String,
     inference_key: Option<String>,
     platform_key: Option<String>,
+    token_provider: Option<Arc<dyn TokenProvider>>,
     cli_version: String,
     timeout: Duration,
     connect_timeout: Duration,
@@ -63,6 +75,7 @@ impl Default for DwClientConfigBuilder {
             admin_base_url: DEFAULT_ADMIN_BASE_URL.to_string(),
             inference_key: None,
             platform_key: None,
+            token_provider: None,
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
             timeout: Duration::from_secs(300),
             connect_timeout: Duration::from_secs(10),
@@ -89,6 +102,12 @@ impl DwClientConfigBuilder {
 
     pub fn platform_key(mut self, key: impl Into<String>) -> Self {
         self.platform_key = Some(key.into());
+        self
+    }
+
+    /// Use a dynamic token source to refresh authentication before each send.
+    pub fn token_provider(mut self, provider: Arc<dyn TokenProvider>) -> Self {
+        self.token_provider = Some(provider);
         self
     }
 
@@ -119,6 +138,7 @@ impl DwClientConfigBuilder {
             admin_base_url: self.admin_base_url,
             inference_key: self.inference_key,
             platform_key: self.platform_key,
+            token_provider: self.token_provider,
             cli_version: self.cli_version,
             timeout: self.timeout,
             connect_timeout: self.connect_timeout,
@@ -190,14 +210,35 @@ impl DwClient {
         }
     }
 
+    /// Build a request to the given path on the specified surface.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        surface: ApiSurface,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, DwError> {
+        let url = format!("{}{}", self.base_url(surface), path);
+        let surface_name = match surface {
+            ApiSurface::Ai => "ai",
+            ApiSurface::Admin => "admin",
+        };
+        let request = self
+            .http
+            .request(method, &url)
+            .header(INTERNAL_SURFACE_HEADER, surface_name);
+
+        // A dynamic provider takes precedence and supplies the token just before
+        // execution. Only static-key clients need a key while building requests.
+        if self.config.token_provider.is_some() {
+            return Ok(request);
+        }
+        let key = self.api_key(surface)?;
+        Ok(request.header(AUTHORIZATION, format!("Bearer {}", key)))
+    }
+
     /// Build a GET request to the given path on the specified surface.
     pub fn get(&self, surface: ApiSurface, path: &str) -> Result<reqwest::RequestBuilder, DwError> {
-        let url = format!("{}{}", self.base_url(surface), path);
-        let key = self.api_key(surface)?;
-        Ok(self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", key)))
+        self.request(reqwest::Method::GET, surface, path)
     }
 
     /// Build a POST request to the given path on the specified surface.
@@ -206,12 +247,7 @@ impl DwClient {
         surface: ApiSurface,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, DwError> {
-        let url = format!("{}{}", self.base_url(surface), path);
-        let key = self.api_key(surface)?;
-        Ok(self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", key)))
+        self.request(reqwest::Method::POST, surface, path)
     }
 
     /// Build a DELETE request to the given path on the specified surface.
@@ -220,12 +256,7 @@ impl DwClient {
         surface: ApiSurface,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, DwError> {
-        let url = format!("{}{}", self.base_url(surface), path);
-        let key = self.api_key(surface)?;
-        Ok(self
-            .http
-            .delete(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", key)))
+        self.request(reqwest::Method::DELETE, surface, path)
     }
 
     /// Build a PATCH request to the given path on the specified surface.
@@ -234,12 +265,45 @@ impl DwClient {
         surface: ApiSurface,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, DwError> {
-        let url = format!("{}{}", self.base_url(surface), path);
-        let key = self.api_key(surface)?;
-        Ok(self
-            .http
-            .patch(&url)
-            .header(AUTHORIZATION, format!("Bearer {}", key)))
+        self.request(reqwest::Method::PATCH, surface, path)
+    }
+
+    /// Build an executable request and replace its authorization with a fresh
+    /// provider token. The private surface marker is always removed.
+    async fn apply_fresh_token(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Request, DwError> {
+        let mut request = request.build()?;
+        let surface_header = request.headers_mut().remove(INTERNAL_SURFACE_HEADER);
+        let surface = match surface_header
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+        {
+            Some("admin") => ApiSurface::Admin,
+            _ => ApiSurface::Ai,
+        };
+
+        if let Some(provider) = self.config.token_provider.as_ref() {
+            let fresh_token = provider.bearer_token(surface).await?;
+            let value =
+                HeaderValue::from_str(&format!("Bearer {fresh_token}")).map_err(|error| {
+                    DwError::Config(format!(
+                        "Token provider returned an invalid bearer token: {error}"
+                    ))
+                })?;
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        Ok(request)
+    }
+
+    /// Send a request with a fresh provider token, returning the raw response.
+    pub async fn send_raw(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, DwError> {
+        let request = self.apply_fresh_token(request).await?;
+        self.http.execute(request).await.map_err(Into::into)
     }
 
     /// Send a request and parse the JSON response, handling errors.
@@ -261,7 +325,7 @@ impl DwClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, DwError> {
-        let response = request.send().await?;
+        let response = self.send_raw(request).await?;
         if response.status().is_success() {
             Ok(response.json().await?)
         } else if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -352,11 +416,11 @@ impl DwClient {
                 None
             };
 
-            let response = match current.send().await {
+            let response = match self.send_raw(current).await {
                 Ok(r) => r,
                 Err(e) => {
                     if let Some(retry) = next
-                        && (e.is_timeout() || e.is_connect())
+                        && e.is_transient()
                     {
                         let delay = Self::backoff_delay(attempt);
                         tracing::warn!(attempt, ?delay, "Network error, retrying: {}", e);
@@ -365,7 +429,7 @@ impl DwClient {
                         attempt += 1;
                         continue;
                     }
-                    return Err(e.into());
+                    return Err(e);
                 }
             };
 
@@ -419,11 +483,11 @@ impl DwClient {
 
     /// Check if a platform key is configured.
     pub fn has_platform_key(&self) -> bool {
-        self.config.platform_key.is_some()
+        self.config.platform_key.is_some() || self.config.token_provider.is_some()
     }
 
     /// Check if an inference key is configured.
     pub fn has_inference_key(&self) -> bool {
-        self.config.inference_key.is_some()
+        self.config.inference_key.is_some() || self.config.token_provider.is_some()
     }
 }

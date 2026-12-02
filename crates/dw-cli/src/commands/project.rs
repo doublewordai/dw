@@ -456,6 +456,11 @@ pub fn init(
 }
 
 /// Run all workflow steps sequentially (skipping setup), with state tracking.
+///
+/// For OAuth accounts, `DOUBLEWORD_API_KEY` injected into a child step is a
+/// 15-minute access token, refreshed before each step. A single child step
+/// that runs longer than 15 minutes should invoke `dw auth token` dynamically
+/// instead of continuing to reuse its original environment variable.
 pub async fn run_all(
     from: usize,
     continue_run: bool,
@@ -557,13 +562,12 @@ pub async fn run_all(
         }
     }
 
-    let api_key = resolve_inference_key(account_override, api_key_override).await?;
-
     for (step_num, step) in &steps {
         if *step_num < start_from {
             continue;
         }
 
+        let api_key = resolve_inference_key(account_override, api_key_override).await?;
         eprintln!("\n[{}/{}] {}", step_num, total, step);
 
         match run_shell_command(step, &[], &loaded.dir, api_key.as_deref()) {

@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use wiremock::matchers::{body_string, method, path};
@@ -10,6 +11,29 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const USER_ID: &str = "33333333-3333-3333-3333-333333333333";
 const ORG_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+#[derive(Debug, Default)]
+struct RecordingTokenProvider {
+    surfaces: Mutex<Vec<dw_client::ApiSurface>>,
+}
+
+impl dw_client::TokenProvider for RecordingTokenProvider {
+    fn bearer_token<'a>(
+        &'a self,
+        surface: dw_client::ApiSurface,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, dw_client::DwError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.surfaces.lock().unwrap().push(surface);
+            Ok(match surface {
+                dw_client::ApiSurface::Ai => "test-ai-token",
+                dw_client::ApiSurface::Admin => "test-admin-token",
+            }
+            .to_string())
+        })
+    }
+}
 
 fn dw_command(home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dw"));
@@ -400,69 +424,95 @@ account_type = "personal""#,
 }
 
 #[tokio::test]
-async fn organization_login_uses_org_slug_and_billing_metadata() {
+async fn device_login_rejects_an_organization_slug() {
     let server = MockServer::start().await;
-    let mut token = token_json("eyJ.org.access", "dwr_org");
-    token["org_id"] = serde_json::json!(ORG_ID);
-    Mock::given(method("POST"))
-        .and(path("/oauth/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(token))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/oauth/device/code"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "device_code": "dwd_org",
-            "user_code": "ACME-CORP",
-            "verification_uri": "https://app.doubleword.ai/oauth/device",
-            "verification_uri_complete": "https://app.doubleword.ai/oauth/device?user_code=ACME-CORP",
-            "expires_in": 30,
-            "interval": 0
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    mount_profile(&server).await;
-    Mock::given(method("GET"))
-        .and(path(format!("/admin/api/v1/users/{USER_ID}/organizations")))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-                "id": ORG_ID,
-                "name": "acme-corp",
-                "display_name": "Acme Corp",
-                "role": "owner"
-            }])),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-
     let home = TempDir::new().unwrap();
     let output = output_with_timeout(
         dw_command(home.path())
-            .args([
-                "login",
-                "--device",
-                "--no-browser",
-                "--org",
-                "acme-corp",
-                "--base-url",
-            ])
+            .args(["login", "--device", "--org", "acme-corp", "--base-url"])
             .arg(server.uri()),
         5,
     )
     .await;
-    assert_success(&output);
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("Warning:"));
-    let config = std::fs::read_to_string(home.path().join(".dw/config.toml")).unwrap();
-    assert!(config.contains("active_account = \"acme-corp\""));
-    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
-    assert!(credentials.contains("[accounts.acme-corp]"));
-    assert!(credentials.contains("account_type = \"organization\""));
-    assert!(credentials.contains(&format!("org_id = \"{ORG_ID}\"")));
-    assert!(credentials.contains(&format!("user_id = \"{ORG_ID}\"")));
-    assert!(!credentials.contains(&format!("user_id = \"{USER_ID}\"")));
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--device"), "unexpected stderr: {stderr}");
+    assert!(stderr.contains("--org"), "unexpected stderr: {stderr}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "conflicting flags must be rejected before any OAuth network traffic"
+    );
+}
+
+#[tokio::test]
+async fn standalone_token_provider_supports_all_methods_and_both_surfaces() {
+    let server = MockServer::start().await;
+    let provider = Arc::new(RecordingTokenProvider::default());
+    let client = dw_client::DwClient::new(
+        dw_client::DwClientConfig::builder()
+            .ai_base_url(server.uri())
+            .admin_base_url(server.uri())
+            .token_provider(provider.clone())
+            .max_retries(0)
+            .build(),
+    )
+    .unwrap();
+
+    let mut expected_surfaces = Vec::new();
+    for (surface, surface_name) in [
+        (dw_client::ApiSurface::Ai, "ai"),
+        (dw_client::ApiSurface::Admin, "admin"),
+    ] {
+        let token = match surface {
+            dw_client::ApiSurface::Ai => "test-ai-token",
+            dw_client::ApiSurface::Admin => "test-admin-token",
+        };
+        for (http_method, method_name) in [
+            ("GET", "get"),
+            ("POST", "post"),
+            ("DELETE", "delete"),
+            ("PATCH", "patch"),
+        ] {
+            let request_path = format!("/standalone/{surface_name}/{method_name}");
+            Mock::given(method(http_method))
+                .and(path(request_path.clone()))
+                .and(wiremock::matchers::header(
+                    "authorization",
+                    format!("Bearer {token}"),
+                ))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let request = match http_method {
+                "GET" => client.get(surface, &request_path),
+                "POST" => client.post(surface, &request_path),
+                "DELETE" => client.delete(surface, &request_path),
+                "PATCH" => client.patch(surface, &request_path),
+                _ => unreachable!(),
+            }
+            .expect("a token provider must not require a static key");
+            let response = client.send_raw(request).await.unwrap();
+            assert_eq!(response.status(), 204);
+            expected_surfaces.push(surface);
+        }
+    }
+
+    assert_eq!(
+        provider.surfaces.lock().unwrap().as_slice(),
+        expected_surfaces.as_slice()
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 8);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.headers.contains_key("x-dw-internal-surface")),
+        "the internal surface marker must never be sent over the wire"
+    );
     server.verify().await;
 }
 
@@ -522,6 +572,99 @@ account_type = "personal""#,
     assert!(String::from_utf8_lossy(&output.stdout).contains("jane@example.com"));
     let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
     assert!(credentials.contains("refresh_token = \"dwr_command_rotated\""));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn long_lived_client_refreshes_an_expiring_token_before_the_next_request() {
+    let server = MockServer::start().await;
+    let mut first_token = token_json("eyJ.dynamic.first", "dwr_dynamic_second");
+    first_token["expires_in"] = serde_json::json!(61);
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_dynamic_initial",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first_token))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_dynamic_second",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.dynamic.second", "dwr_dynamic_final")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/batches/batch_dynamic"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.dynamic.first",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "id": "batch_dynamic",
+                    "object": "batch",
+                    "endpoint": "/v1/chat/completions",
+                    "input_file_id": "file_input",
+                    "completion_window": "24h",
+                    "status": "completed",
+                    "output_file_id": "file_dynamic",
+                    "created_at": 1
+                }))
+                // Let the 61-second token enter its 60-second refresh window.
+                .set_delay(Duration::from_millis(2100)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/files/file_dynamic/content"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.dynamic.second",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"result\":\"ok\"}\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    let expires_at = chrono::Utc::now().timestamp() + 30;
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+auth_mode = "oauth"
+refresh_token = "dwr_dynamic_initial"
+access_token = "eyJ.dynamic.initial"
+access_token_expires_at = {expires_at}
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args(["batches", "results", "batch_dynamic", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+
+    assert_success(&output);
+    assert_eq!(output.stdout, b"{\"result\":\"ok\"}\n");
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("access_token = \"eyJ.dynamic.second\""));
+    assert!(credentials.contains("refresh_token = \"dwr_dynamic_final\""));
     server.verify().await;
 }
 
@@ -690,6 +833,83 @@ async fn callback_listener_ignores_idle_and_wrong_state_requests() {
     assert_success(&output);
     let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
     assert!(credentials.contains("access_token = \"eyJ.noise.access\""));
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_succeeds_when_the_browser_drops_the_socket() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.dropped.access", "dwr_dropped")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_profile(&server).await;
+
+    let home = TempDir::new().unwrap();
+    let mut command = dw_command(home.path());
+    command
+        .args(["login", "--no-browser", "--base-url"])
+        .arg(server.uri())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let authorize_url = loop {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("timed out waiting for authorization URL")
+            .unwrap()
+            .expect("dw exited before printing authorization URL");
+        let candidate = line.trim();
+        if candidate.starts_with("http") && candidate.contains("/oauth/authorize?") {
+            break candidate.to_string();
+        }
+    };
+    let authorize_url = url::Url::parse(&authorize_url).unwrap();
+    let query: HashMap<String, String> = authorize_url.query_pairs().into_owned().collect();
+    let redirect_url = url::Url::parse(&query["redirect_uri"]).unwrap();
+    let callback_target = format!(
+        "/callback?code=dwa_dropped&state={}",
+        urlencoding::encode(&query["state"])
+    );
+
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect((
+        redirect_url.host_str().unwrap(),
+        redirect_url.port().unwrap(),
+    ))
+    .await
+    .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET {callback_target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                redirect_url.host_str().unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Half-close the request and immediately drop our side instead of waiting
+    // for the HTML success page. Login must still exchange the valid code.
+    stream.shutdown().await.unwrap();
+    drop(stream);
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("login did not finish after the callback socket closed")
+        .unwrap();
+    assert_success(&output);
+    assert!(output.stdout.is_empty());
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("access_token = \"eyJ.dropped.access\""));
     server.verify().await;
 }
 

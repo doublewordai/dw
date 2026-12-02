@@ -12,6 +12,7 @@ use cli::{
 use config::{ServerOverrides, build_client, load_config, load_credentials, resolve_account};
 use output::OutputFormat;
 use std::io::IsTerminal;
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
@@ -35,6 +36,76 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+/// Refreshes OAuth access tokens in memory for long-running API clients.
+struct OAuthTokenProvider {
+    account_name: String,
+    cached_token: tokio::sync::Mutex<Option<(String, i64)>>,
+}
+
+impl OAuthTokenProvider {
+    fn new(account_name: String) -> Self {
+        Self {
+            account_name,
+            cached_token: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl std::fmt::Debug for OAuthTokenProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthTokenProvider")
+            .field("account_name", &self.account_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl dw_client::TokenProvider for OAuthTokenProvider {
+    fn bearer_token<'a>(
+        &'a self,
+        _surface: dw_client::ApiSurface,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, dw_client::DwError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let now = chrono::Utc::now().timestamp();
+            let mut cached = self.cached_token.lock().await;
+            if let Some((token, expires_at)) = cached.as_ref()
+                && expires_at.saturating_sub(now) >= 60
+            {
+                return Ok(token.clone());
+            }
+
+            let refreshed = commands::auth::ensure_valid_oauth_token(&self.account_name, 60)
+                .await
+                .map_err(|error| dw_client::DwError::Config(error.to_string()))?;
+            let credentials = config::load_credentials();
+            let account = credentials
+                .accounts
+                .get(&self.account_name)
+                .ok_or_else(|| {
+                    dw_client::DwError::Config(format!(
+                        "OAuth account '{}' disappeared while loading its access token.",
+                        self.account_name
+                    ))
+                })?;
+            let expires_at = account.access_token_expires_at.ok_or_else(|| {
+                dw_client::DwError::Config(format!(
+                    "OAuth account '{}' has no access-token expiry.",
+                    self.account_name
+                ))
+            })?;
+            let access_token = account
+                .access_token
+                .clone()
+                .filter(|token| !token.is_empty())
+                .unwrap_or(refreshed);
+            *cached = Some((access_token.clone(), expires_at));
+            Ok(access_token)
+        })
+    }
+}
 
 /// Hint on first run when no accounts are stored.
 fn maybe_show_welcome(credentials: &config::Credentials) {
@@ -199,6 +270,12 @@ async fn run() -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
             let account_name = account_name.to_string();
             let mut account = account.clone();
+            let token_provider = (account.auth_mode.as_deref() == Some("oauth")
+                && api_key_override.is_none())
+            .then(|| {
+                Arc::new(OAuthTokenProvider::new(account_name.clone()))
+                    as Arc<dyn dw_client::TokenProvider>
+            });
             if let Some(api_key) = api_key_override {
                 account.inference_key = Some(api_key.clone());
                 account.platform_key = Some(api_key);
@@ -209,7 +286,7 @@ async fn run() -> anyhow::Result<()> {
                 account.platform_key = Some(token.clone());
                 account.api_key = token;
             }
-            let client = build_client(&account, &config, &server_overrides)?;
+            let client = build_client(&account, &config, &server_overrides, token_provider)?;
             let client_cfg = config.client.clone().unwrap_or_default();
             let poll_interval = client_cfg.effective_poll_interval();
             let max_retries = client_cfg.max_retries;

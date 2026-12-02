@@ -104,7 +104,7 @@ impl DwClient {
             .get(ApiSurface::Ai, &format!("/v1/batches/{}/results", batch_id))?
             .query(&query_params);
 
-        let response = request.send().await?;
+        let response = self.send_raw(request).await?;
 
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after = DwClient::extract_retry_after(response).await;
