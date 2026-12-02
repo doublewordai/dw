@@ -99,7 +99,7 @@ async fn browser_login_completes_pkce_and_saves_oauth_account() {
     let home = TempDir::new().unwrap();
     let mut child = dw_command(home.path());
     child
-        .args(["login", "--no-browser", "--base-url"])
+        .args(["login", "--no-browser", "--org", "acme-corp", "--base-url"])
         .arg(server.uri())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -129,6 +129,7 @@ async fn browser_login_completes_pkce_and_saves_oauth_account() {
         "inference batches files models:read profile offline_access"
     );
     assert_eq!(query["code_challenge"].len(), 43);
+    assert_eq!(query["org"], "acme-corp");
 
     let callback_url = format!(
         "{}?code=dwa_browser&state={}",
@@ -357,7 +358,9 @@ refresh_token = "dwr_single_use"
 access_token = "eyJ.expired.access"
 access_token_expires_at = 1
 oauth_client_id = "dw-cli"
-account_type = "personal""#
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
         ),
     );
 
@@ -438,18 +441,28 @@ async fn organization_login_uses_org_slug_and_billing_metadata() {
     let home = TempDir::new().unwrap();
     let output = output_with_timeout(
         dw_command(home.path())
-            .args(["login", "--device", "--no-browser", "--base-url"])
+            .args([
+                "login",
+                "--device",
+                "--no-browser",
+                "--org",
+                "acme-corp",
+                "--base-url",
+            ])
             .arg(server.uri()),
         5,
     )
     .await;
     assert_success(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Warning:"));
     let config = std::fs::read_to_string(home.path().join(".dw/config.toml")).unwrap();
     assert!(config.contains("active_account = \"acme-corp\""));
     let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
     assert!(credentials.contains("[accounts.acme-corp]"));
     assert!(credentials.contains("account_type = \"organization\""));
     assert!(credentials.contains(&format!("org_id = \"{ORG_ID}\"")));
+    assert!(credentials.contains(&format!("user_id = \"{ORG_ID}\"")));
+    assert!(!credentials.contains(&format!("user_id = \"{USER_ID}\"")));
     server.verify().await;
 }
 
@@ -493,7 +506,9 @@ refresh_token = "dwr_command"
 access_token = "eyJ.expired.command"
 access_token_expires_at = 1
 oauth_client_id = "dw-cli"
-account_type = "personal""#
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
         ),
     );
     let output = output_with_timeout(
@@ -525,13 +540,17 @@ async fn invalid_grant_is_actionable_and_never_writes_stdout() {
     let home = TempDir::new().unwrap();
     write_account(
         home.path(),
-        r#"display_name = "Jane Example"
+        &format!(
+            r#"display_name = "Jane Example"
 auth_mode = "oauth"
 refresh_token = "dwr_revoked"
 access_token = "eyJ.expired.access"
 access_token_expires_at = 1
 oauth_client_id = "dw-cli"
+base_url = "{}"
 account_type = "personal""#,
+            server.uri()
+        ),
     );
     let output = output_with_timeout(
         dw_command(home.path())
@@ -565,13 +584,17 @@ async fn logout_revokes_refresh_grant_before_removing_credentials() {
     let home = TempDir::new().unwrap();
     write_account(
         home.path(),
-        r#"display_name = "Jane Example"
+        &format!(
+            r#"display_name = "Jane Example"
 auth_mode = "oauth"
 refresh_token = "dwr_logout"
 access_token = "eyJ.logout.access"
 access_token_expires_at = 1
 oauth_client_id = "dw-cli"
+base_url = "{}"
 account_type = "personal""#,
+            server.uri()
+        ),
     );
     let output = output_with_timeout(
         dw_command(home.path())
@@ -585,5 +608,307 @@ account_type = "personal""#,
     let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
     assert!(!credentials.contains("dwr_logout"));
     assert!(!credentials.contains("accounts.default"));
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn callback_listener_ignores_idle_and_wrong_state_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(token_json("eyJ.noise.access", "dwr_noise")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_profile(&server).await;
+
+    let home = TempDir::new().unwrap();
+    let mut command = dw_command(home.path());
+    command
+        .args(["login", "--no-browser", "--base-url"])
+        .arg(server.uri())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let authorize_url = loop {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("timed out waiting for authorization URL")
+            .unwrap()
+            .expect("dw exited before printing authorization URL");
+        let candidate = line.trim();
+        if candidate.starts_with("http") && candidate.contains("/oauth/authorize?") {
+            break candidate.to_string();
+        }
+    };
+    let authorize_url = url::Url::parse(&authorize_url).unwrap();
+    let query: HashMap<String, String> = authorize_url.query_pairs().into_owned().collect();
+    let redirect_url = url::Url::parse(&query["redirect_uri"]).unwrap();
+
+    // Keep a connection open without writing an HTTP request. The listener
+    // must time it out and continue accepting rather than hanging or exiting.
+    let _idle = tokio::net::TcpStream::connect((
+        redirect_url.host_str().unwrap(),
+        redirect_url.port().unwrap(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let wrong_state = format!(
+        "{}?error=access_denied&error_description=attacker&state=wrong-state",
+        query["redirect_uri"]
+    );
+    let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(wrong_state))
+        .await
+        .expect("wrong-state callback was not handled after the idle connection")
+        .unwrap();
+    assert_eq!(response.status(), 400);
+
+    let favicon = format!(
+        "http://{}:{}/favicon.ico",
+        redirect_url.host_str().unwrap(),
+        redirect_url.port().unwrap()
+    );
+    assert_eq!(reqwest::get(favicon).await.unwrap().status(), 400);
+
+    let callback_url = format!(
+        "{}?code=dwa_after_noise&state={}",
+        query["redirect_uri"],
+        urlencoding::encode(&query["state"])
+    );
+    assert_eq!(reqwest::get(callback_url).await.unwrap().status(), 200);
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("login did not finish after the valid callback")
+        .unwrap();
+    assert_success(&output);
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("access_token = \"eyJ.noise.access\""));
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_rename_waits_for_rotation_and_preserves_new_refresh_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_before_rename",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.rename.access", "dwr_after_rename"))
+                .set_delay(Duration::from_millis(1200)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+user_id = "{USER_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_before_rename"
+access_token = "eyJ.expired.access"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+
+    let mut token_command = dw_command(home.path());
+    token_command
+        .args(["auth", "token", "--base-url"])
+        .arg(server.uri())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let token = token_command.spawn().unwrap();
+
+    let request_started = tokio::time::Instant::now();
+    loop {
+        let saw_refresh = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/oauth/token");
+        if saw_refresh {
+            break;
+        }
+        assert!(
+            request_started.elapsed() < Duration::from_secs(3),
+            "refresh request did not reach the OAuth server"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut rename_command = dw_command(home.path());
+    rename_command
+        .args(["account", "rename", "default", "renamed"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let rename = rename_command.spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (token, rename) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(token.wait_with_output(), rename.wait_with_output())
+    })
+    .await
+    .expect("token rotation and account rename timed out");
+    let token = token.unwrap();
+    let rename = rename.unwrap();
+    assert_success(&token);
+    assert_eq!(token.stdout, b"eyJ.rename.access\n");
+    assert_success(&rename);
+
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("[accounts.renamed]"));
+    assert!(credentials.contains("refresh_token = \"dwr_after_rename\""));
+    assert!(!credentials.contains("dwr_before_rename"));
+    let config = std::fs::read_to_string(home.path().join(".dw/config.toml")).unwrap();
+    assert!(config.contains("active_account = \"renamed\""));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn refresh_and_revoke_ignore_environment_base_url_override() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_pinned",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.pinned.access", "dwr_pinned_rotated")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .and(body_string(
+            "client_id=dw-cli&token=dwr_pinned_rotated&token_type_hint=refresh_token",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+auth_mode = "oauth"
+refresh_token = "dwr_pinned"
+access_token = "eyJ.expired.access"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args(["auth", "token"])
+            .env("DW_BASE_URL", "http://127.0.0.1:9"),
+        5,
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(output.stdout, b"eyJ.pinned.access\n");
+
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args(["logout"])
+            .env("DW_BASE_URL", "http://127.0.0.1:9"),
+        5,
+    )
+    .await;
+    assert_success(&output);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn project_run_refreshes_oauth_and_honors_explicit_api_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_project",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.project.access", "dwr_project_rotated")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+auth_mode = "oauth"
+refresh_token = "dwr_project"
+access_token = "eyJ.expired.access"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+    let project = TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("dw.toml"),
+        "[steps.capture]\nrun = \"printf '%s' \\\"$DOUBLEWORD_API_KEY\\\" > project-token.txt\"\n",
+    )
+    .unwrap();
+
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args(["project", "run", "capture"])
+            .current_dir(project.path())
+            .env("DW_BASE_URL", "http://127.0.0.1:9"),
+        5,
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("project-token.txt")).unwrap(),
+        "eyJ.project.access"
+    );
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("refresh_token = \"dwr_project_rotated\""));
+
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args(["project", "run", "capture"])
+            .current_dir(project.path())
+            .env("DW_API_KEY", "sk-explicit-project"),
+        5,
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("project-token.txt")).unwrap(),
+        "sk-explicit-project"
+    );
     server.verify().await;
 }

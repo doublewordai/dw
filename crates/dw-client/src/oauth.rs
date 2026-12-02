@@ -8,6 +8,18 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn oauth_http_client() -> Result<reqwest::Client, DwError> {
+    reqwest::Client::builder()
+        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
+        .build()
+        .map_err(DwError::from)
+}
 
 /// The authorization request material for a PKCE S256 login.
 #[derive(Debug, Clone)]
@@ -49,6 +61,7 @@ pub fn build_authorize_url(
     scope: &str,
     code_challenge: &str,
     state: &str,
+    org: Option<&str>,
 ) -> Result<String, DwError> {
     let mut url = url::Url::parse(&format!(
         "{}/oauth/authorize",
@@ -62,6 +75,9 @@ pub fn build_authorize_url(
         .append_pair("code_challenge", code_challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state);
+    if let Some(org) = org {
+        url.query_pairs_mut().append_pair("org", org);
+    }
     Ok(url.into())
 }
 
@@ -143,7 +159,7 @@ async fn send_form<T>(url: String, form: Vec<(&str, &str)>) -> Result<T, DwError
 where
     T: serde::de::DeserializeOwned,
 {
-    let response = reqwest::Client::new().post(url).form(&form).send().await?;
+    let response = oauth_http_client()?.post(url).form(&form).send().await?;
     if response.status().is_success() {
         Ok(response.json().await?)
     } else {
@@ -191,7 +207,7 @@ pub async fn poll_device_token(
     client_id: &str,
     device_code: &str,
 ) -> Result<DevicePollOutcome, DwError> {
-    let response = reqwest::Client::new()
+    let response = oauth_http_client()?
         .post(format!("{}/oauth/token", base_url.trim_end_matches('/')))
         .form(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -267,7 +283,7 @@ pub async fn revoke_token(
     token: &str,
     token_type_hint: &str,
 ) -> Result<(), DwError> {
-    let response = reqwest::Client::new()
+    let response = oauth_http_client()?
         .post(format!("{}/oauth/revoke", base_url.trim_end_matches('/')))
         .form(&[
             ("client_id", client_id),
@@ -314,6 +330,7 @@ mod tests {
                 "inference batches files models:read profile offline_access",
                 "challenge",
                 "state",
+                Some("Acme Corp / R&D"),
             )
             .unwrap(),
         )
@@ -325,6 +342,7 @@ mod tests {
         assert_eq!(params["redirect_uri"], "http://127.0.0.1:54321/callback");
         assert_eq!(params["code_challenge_method"], "S256");
         assert_eq!(params["state"], "state");
+        assert_eq!(params["org"], "Acme Corp / R&D");
     }
 
     #[tokio::test]

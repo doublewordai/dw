@@ -1,6 +1,11 @@
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const DEFAULT_ADMIN_URL: &str = "https://app.doubleword.ai";
+static CREDENTIALS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Global CLI configuration stored in ~/.dw/config.toml.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -91,7 +96,7 @@ fn default_ai_url() -> String {
 }
 
 fn default_admin_url() -> String {
-    "https://app.doubleword.ai".to_string()
+    DEFAULT_ADMIN_URL.to_string()
 }
 
 impl Default for ServerConfig {
@@ -108,6 +113,47 @@ impl Default for ServerConfig {
 pub struct Credentials {
     #[serde(default)]
     pub accounts: BTreeMap<String, Account>,
+}
+
+impl Credentials {
+    /// Mutate credentials using a fresh, exclusively locked snapshot.
+    ///
+    /// The lock is acquired before reading so a mutation can never write a
+    /// startup-time snapshot over tokens rotated by another CLI process.
+    pub fn update_locked<F, R>(f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut Credentials) -> anyhow::Result<R>,
+    {
+        let lock = CredentialsLock::acquire()?;
+        Self::update_with_lock(&lock, f)
+    }
+
+    /// Re-read and mutate credentials while the caller retains an existing lock.
+    /// This is used by OAuth flows that must hold the lock across an HTTP call.
+    pub(crate) fn update_with_lock<F, R>(_lock: &CredentialsLock, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut Credentials) -> anyhow::Result<R>,
+    {
+        let mut fresh = Self::read_fresh()?;
+        let result = f(&mut fresh)?;
+        save_credentials(&fresh)?;
+        Ok(result)
+    }
+
+    /// Read a fresh snapshot while holding the credentials lock.
+    pub(crate) fn read_with_lock(_lock: &CredentialsLock) -> anyhow::Result<Self> {
+        Self::read_fresh()
+    }
+
+    fn read_fresh() -> anyhow::Result<Self> {
+        let path = config_dir().join("credentials.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => toml::from_str(&contents)
+                .map_err(|error| anyhow::anyhow!("Could not parse {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
+        }
+    }
 }
 
 /// A stored account (personal or org-scoped).
@@ -232,14 +278,18 @@ pub fn load_credentials() -> Credentials {
 pub fn save_credentials(creds: &Credentials) -> std::io::Result<()> {
     let dir = ensure_config_dir()?;
     let path = dir.join("credentials.toml");
-    let temp_path = dir.join(format!(".credentials.toml.tmp.{}", std::process::id()));
+    let temp_path = dir.join(format!(
+        ".credentials.toml.tmp.{}.{}",
+        std::process::id(),
+        CREDENTIALS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let contents = toml::to_string_pretty(creds)
         .map_err(|e| std::io::Error::other(format!("TOML serialize error: {e}")))?;
 
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -262,6 +312,48 @@ pub fn save_credentials(creds: &Credentials) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Exclusive inter-process lock for credential read-modify-write operations.
+pub(crate) struct CredentialsLock(std::fs::File);
+
+impl CredentialsLock {
+    pub(crate) fn acquire() -> anyhow::Result<Self> {
+        let path = ensure_config_dir()?.join("credentials.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Could not lock credentials file");
+            }
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CredentialsLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.0;
+        }
+    }
 }
 
 /// Resolve the active account from CLI flag, config, or error.
@@ -380,6 +472,21 @@ pub fn oauth_base_url(
         .or_else(|| account.and_then(|a| a.base_url.clone()))
         .or_else(|| config.servers.as_ref().map(|s| s.admin.clone()))
         .unwrap_or_else(default_admin_url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Resolve the server that owns an account's refresh token.
+///
+/// Refresh and revocation deliberately ignore CLI/environment URL overrides:
+/// sending a stored refresh token to another host could disclose it.
+pub fn account_oauth_base_url(account: &Account) -> String {
+    account
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(DEFAULT_ADMIN_URL)
         .trim_end_matches('/')
         .to_string()
 }

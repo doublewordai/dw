@@ -53,7 +53,7 @@ async fn run() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
 
     let mut config = load_config();
-    let mut credentials = load_credentials();
+    let credentials = load_credentials();
 
     let format = cli.output.unwrap_or_else(OutputFormat::default_for_stdout);
 
@@ -75,21 +75,17 @@ async fn run() -> anyhow::Result<()> {
             commands::auth::login(
                 &args,
                 &mut config,
-                &mut credentials,
                 api_key_override.as_deref(),
                 base_url_override,
             )
             .await
         }
-        Commands::Logout(args) => {
-            commands::auth::logout(&args, &mut config, &mut credentials, base_url_override).await
-        }
+        Commands::Logout(args) => commands::auth::logout(&args, &mut config).await,
         Commands::Auth(subcmd) => match subcmd {
             AuthCommands::Token(args) => {
                 commands::auth::auth_token(
                     cli.account.as_deref(),
                     args.min_ttl,
-                    base_url_override,
                     api_key_override.as_deref(),
                 )
                 .await
@@ -111,10 +107,22 @@ async fn run() -> anyhow::Result<()> {
             } => commands::project::init(name.as_deref(), template.as_deref(), &with_sdks),
             ProjectCommands::Setup => commands::project::setup(),
             ProjectCommands::Run { step, args } => {
-                commands::project::run(&step, &args, cli.account.as_deref())
+                commands::project::run(
+                    &step,
+                    &args,
+                    cli.account.as_deref(),
+                    api_key_override.as_deref(),
+                )
+                .await
             }
             ProjectCommands::RunAll { from, r#continue } => {
-                commands::project::run_all(from, r#continue, cli.account.as_deref())
+                commands::project::run_all(
+                    from,
+                    r#continue,
+                    cli.account.as_deref(),
+                    api_key_override.as_deref(),
+                )
+                .await
             }
             ProjectCommands::Status => commands::project::status(),
             ProjectCommands::Clean => commands::project::clean(),
@@ -172,19 +180,15 @@ async fn run() -> anyhow::Result<()> {
                 commands::account::list(&config, &credentials, format);
                 Ok(())
             }
-            AccountCommands::Switch { name } => {
-                commands::account::switch(&name, &mut config, &credentials)
-            }
+            AccountCommands::Switch { name } => commands::account::switch(&name, &mut config),
             AccountCommands::Current => {
                 commands::account::current(&config, &credentials);
                 Ok(())
             }
             AccountCommands::Rename { current, new } => {
-                commands::account::rename(&current, &new, &mut config, &mut credentials)
+                commands::account::rename(&current, &new, &mut config)
             }
-            AccountCommands::Remove { name } => {
-                commands::account::remove(&name, &mut config, &mut credentials)
-            }
+            AccountCommands::Remove { name } => commands::account::remove(&name, &mut config),
         },
 
         // --- Commands requiring authentication ---
@@ -199,9 +203,7 @@ async fn run() -> anyhow::Result<()> {
                 account.inference_key = Some(api_key.clone());
                 account.platform_key = Some(api_key);
             } else if account.auth_mode.as_deref() == Some("oauth") {
-                let token =
-                    commands::auth::ensure_valid_oauth_token(&account_name, 60, base_url_override)
-                        .await?;
+                let token = commands::auth::ensure_valid_oauth_token(&account_name, 60).await?;
                 account.access_token = Some(token.clone());
                 account.inference_key = Some(token.clone());
                 account.platform_key = Some(token.clone());

@@ -13,25 +13,23 @@ const OAUTH_SCOPES: &str = "inference batches files models:read profile offline_
 pub async fn login(
     args: &LoginArgs,
     config: &mut Config,
-    credentials: &mut Credentials,
     api_key: Option<&str>,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(api_key) = api_key {
-        return login_with_key(api_key, credentials, config, base_url_override).await;
+        return login_with_key(api_key, config, base_url_override).await;
     }
 
     if args.device {
-        login_device(args, credentials, config, base_url_override).await
+        login_device(args, config, base_url_override).await
     } else {
-        login_browser(args, credentials, config, base_url_override).await
+        login_browser(args, config, base_url_override).await
     }
 }
 
 /// Login with a provided API key (headless/agent mode).
 async fn login_with_key(
     api_key: &str,
-    credentials: &mut Credentials,
     config: &mut Config,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -72,9 +70,11 @@ async fn login_with_key(
         ..Default::default()
     };
 
-    credentials.accounts.insert(account_name.clone(), account);
+    Credentials::update_locked(|fresh| {
+        fresh.accounts.insert(account_name.clone(), account);
+        Ok(())
+    })?;
     config.active_account = Some(account_name);
-    config::save_credentials(credentials)?;
     config::save_config(config)?;
 
     eprintln!("Logged in with API key. Active account: default");
@@ -87,7 +87,6 @@ async fn login_with_key(
 /// Browser-based OAuth Authorization Code + PKCE S256 login.
 async fn login_browser(
     args: &LoginArgs,
-    credentials: &mut Credentials,
     config: &mut Config,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -103,6 +102,7 @@ async fn login_browser(
         OAUTH_SCOPES,
         &pkce.code_challenge,
         &pkce.state,
+        args.org.as_deref(),
     )?;
 
     if args.no_browser {
@@ -131,9 +131,9 @@ async fn login_browser(
     complete_oauth_login(
         token,
         args.r#as.as_deref(),
+        args.org.as_deref(),
         base_url_override,
         config,
-        credentials,
     )
     .await
 }
@@ -143,18 +143,81 @@ async fn wait_for_authorization_code(
     listener: &tokio::net::TcpListener,
     expected_state: &str,
 ) -> anyhow::Result<String> {
-    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        wait_for_authorization_code_loop(listener, expected_state),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Login timed out after 5 minutes."))?
+}
 
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(300), listener.accept())
-        .await
-        .map_err(|_| anyhow::anyhow!("Login timed out after 5 minutes."))??;
+async fn wait_for_authorization_code_loop(
+    listener: &tokio::net::TcpListener,
+    expected_state: &str,
+) -> anyhow::Result<String> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let request =
+            match tokio::time::timeout(Duration::from_secs(5), read_callback_request(&mut stream))
+                .await
+            {
+                Ok(Ok(request)) => request,
+                Ok(Err(_)) => {
+                    let _ = send_response(&mut stream, "400 Bad Request", "Invalid request.").await;
+                    continue;
+                }
+                Err(_) => {
+                    let _ = send_response(&mut stream, "408 Request Timeout", "Request timed out.")
+                        .await;
+                    continue;
+                }
+            };
+
+        let request = String::from_utf8_lossy(&request);
+        let path = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+
+        match parse_callback(path, expected_state) {
+            Ok(code) => {
+                send_response(
+                    &mut stream,
+                    "200 OK",
+                    "Authentication successful! You can close this tab.",
+                )
+                .await?;
+                return Ok(code);
+            }
+            Err(CallbackError::Retryable(_)) => {
+                let _ = send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Invalid or unexpected authentication callback.",
+                )
+                .await;
+            }
+            Err(CallbackError::Fatal(message)) => {
+                let _ =
+                    send_response(&mut stream, "400 Bad Request", "Authentication failed.").await;
+                anyhow::bail!(message);
+            }
+        }
+    }
+}
+
+async fn read_callback_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
 
     let mut request = Vec::with_capacity(1024);
     let mut buf = [0u8; 1024];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
         if request.len() >= 16 * 1024 {
-            send_response(&mut stream, "400 Bad Request", "Request too large.").await?;
-            anyhow::bail!("OAuth callback request was too large.");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OAuth callback request was too large",
+            ));
         }
         let n = stream.read(&mut buf).await?;
         if n == 0 {
@@ -162,58 +225,62 @@ async fn wait_for_authorization_code(
         }
         request.extend_from_slice(&buf[..n]);
     }
+    Ok(request)
+}
 
-    let request = String::from_utf8_lossy(&request);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
+#[derive(Debug)]
+enum CallbackError {
+    Retryable(String),
+    Fatal(String),
+}
 
-    match parse_callback(path, expected_state) {
-        Ok(code) => {
-            send_response(
-                &mut stream,
-                "200 OK",
-                "Authentication successful! You can close this tab.",
-            )
-            .await?;
-            Ok(code)
-        }
-        Err(error) => {
-            send_response(&mut stream, "400 Bad Request", "Authentication failed.").await?;
-            Err(error)
+impl std::fmt::Display for CallbackError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) => formatter.write_str(message),
         }
     }
 }
 
+impl std::error::Error for CallbackError {}
+
 /// Parse a callback request target and enforce the exact CSRF state.
-fn parse_callback(path: &str, expected_state: &str) -> anyhow::Result<String> {
-    let url = url::Url::parse(&format!("http://127.0.0.1{path}"))
-        .context("Invalid OAuth callback URL")?;
+fn parse_callback(path: &str, expected_state: &str) -> Result<String, CallbackError> {
+    let url = url::Url::parse(&format!("http://127.0.0.1{path}")).map_err(|error| {
+        CallbackError::Retryable(format!("Invalid OAuth callback URL: {error}"))
+    })?;
     if url.path() != "/callback" {
-        anyhow::bail!("Unexpected OAuth callback path '{}'.", url.path());
+        return Err(CallbackError::Retryable(format!(
+            "Unexpected OAuth callback path '{}'.",
+            url.path()
+        )));
     }
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
 
+    // Validate state before looking at error parameters: a third party must not
+    // be able to abort a login by sending `?error=access_denied` without state.
+    match params.get("state") {
+        Some(state) if state == expected_state => {}
+        _ => {
+            return Err(CallbackError::Retryable(
+                "CSRF state mismatch. Callback ignored.".to_string(),
+            ));
+        }
+    }
     if params.contains_key("error") {
-        anyhow::bail!(
+        return Err(CallbackError::Fatal(format!(
             "Authorization was denied{}.",
             params
                 .get("error_description")
                 .map(|message| format!(": {message}"))
                 .unwrap_or_default()
-        );
-    }
-    match params.get("state") {
-        Some(state) if state == expected_state => {}
-        _ => anyhow::bail!("CSRF state mismatch. Login aborted."),
+        )));
     }
     params
         .get("code")
         .filter(|code| !code.is_empty())
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("No authorization code in callback"))
+        .ok_or_else(|| CallbackError::Fatal("No authorization code in callback".to_string()))
 }
 
 async fn send_response(
@@ -245,7 +312,6 @@ async fn send_response(
 /// RFC 8628 Device Authorization login.
 async fn login_device(
     args: &LoginArgs,
-    credentials: &mut Credentials,
     config: &mut Config,
     base_url_override: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -274,9 +340,9 @@ async fn login_device(
     complete_oauth_login(
         token,
         args.r#as.as_deref(),
+        args.org.as_deref(),
         base_url_override,
         config,
-        credentials,
     )
     .await
 }
@@ -325,9 +391,9 @@ where
 async fn complete_oauth_login(
     token: OAuthTokenResponse,
     custom_name: Option<&str>,
+    requested_org: Option<&str>,
     base_url_override: Option<&str>,
     config: &mut Config,
-    credentials: &mut Credentials,
 ) -> anyhow::Result<()> {
     if token.access_token.is_empty() {
         anyhow::bail!("OAuth server returned an empty access token.");
@@ -365,6 +431,23 @@ async fn complete_oauth_login(
             .clone()
             .or_else(|| organization.name.clone())
             .unwrap_or_else(|| token.org_id.clone());
+        if let Some(requested_org) = requested_org {
+            let requested_slug = slugify(requested_org);
+            let matches = [
+                Some(organization.id.as_str()),
+                organization.name.as_deref(),
+                organization.display_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|candidate| candidate == requested_org || slugify(candidate) == requested_slug);
+            if !matches {
+                eprintln!(
+                    "Warning: requested organization '{}' but authorized workspace '{}' (organization ID {}). Choose that workspace in the browser or run `dw login --org {}` again.",
+                    requested_org, org_name, organization.id, organization.id
+                );
+            }
+        }
         let slug = organization
             .name
             .as_deref()
@@ -380,6 +463,12 @@ async fn complete_oauth_login(
             .unwrap_or_else(|| token.org_id.clone());
         (org_name.clone(), Some(org_name), "organization", slug)
     } else {
+        if let Some(requested_org) = requested_org {
+            eprintln!(
+                "Warning: requested organization '{}' but the authorized token is for a personal workspace. Select the organization in the browser and log in again.",
+                requested_org
+            );
+        }
         let display_name = user
             .display_name
             .clone()
@@ -406,9 +495,14 @@ async fn complete_oauth_login(
     let expires_at = chrono::Utc::now()
         .timestamp()
         .saturating_add(token.expires_in);
+    let user_id = if is_organization {
+        token.org_id.clone()
+    } else {
+        user.id.clone()
+    };
     let account = Account {
         display_name,
-        user_id: user.id,
+        user_id,
         email: user.email,
         auth_mode: Some("oauth".to_string()),
         refresh_token: token.refresh_token,
@@ -427,15 +521,18 @@ async fn complete_oauth_login(
         ..Default::default()
     };
 
-    let final_name = deduplicated_account_name(account_name, &account, credentials);
-    credentials.accounts.insert(final_name.clone(), account);
+    let display_name_for_log = account.display_name.clone();
+    let final_name = Credentials::update_locked(move |fresh| {
+        let final_name = deduplicated_account_name(account_name, &account, fresh);
+        fresh.accounts.insert(final_name.clone(), account);
+        Ok(final_name)
+    })?;
     config.active_account = Some(final_name.clone());
-    config::save_credentials(credentials)?;
     config::save_config(config)?;
 
     eprintln!(
         "Logged in as {}. Active account: {}",
-        credentials.accounts[&final_name].display_name, final_name
+        display_name_for_log, final_name
     );
     Ok(())
 }
@@ -488,7 +585,6 @@ fn deduplicated_account_name(
 pub async fn ensure_valid_oauth_token(
     account_key: &str,
     min_ttl_secs: i64,
-    base_url_override: Option<&str>,
 ) -> anyhow::Result<String> {
     let now = chrono::Utc::now().timestamp();
     let config = config::load_config();
@@ -499,26 +595,27 @@ pub async fn ensure_valid_oauth_token(
         return Ok(token);
     }
 
-    let _lock = CredentialsLock::acquire()?;
+    let lock = config::CredentialsLock::acquire()?;
 
     // Another process may have completed a rotation while this process waited.
-    let credentials = config::load_credentials();
-    let (_, account) = config::resolve_account(Some(account_key), &config, &credentials)
+    let credentials = Credentials::read_with_lock(&lock)?;
+    let (resolved_key, account) = config::resolve_account(Some(account_key), &config, &credentials)
         .map_err(|error| anyhow::anyhow!(error))?;
+    let resolved_key = resolved_key.to_string();
     let now = chrono::Utc::now().timestamp();
     if let Some(token) = cached_access_token(account, now, min_ttl_secs) {
         return Ok(token);
     }
 
-    let refresh_token = account.refresh_token.as_deref().ok_or_else(|| {
+    let refresh_token = account.refresh_token.clone().ok_or_else(|| {
         anyhow::anyhow!("Session expired or revoked. Run 'dw login' to re-authenticate.")
     })?;
     let client_id = account
         .oauth_client_id
-        .as_deref()
-        .unwrap_or(OAUTH_CLIENT_ID);
-    let base_url = config::oauth_base_url(Some(account), &config, base_url_override);
-    let token = match oauth::refresh_access_token(&base_url, client_id, refresh_token).await {
+        .clone()
+        .unwrap_or_else(|| OAUTH_CLIENT_ID.to_string());
+    let base_url = config::account_oauth_base_url(account);
+    let token = match oauth::refresh_access_token(&base_url, &client_id, &refresh_token).await {
         Ok(token) => token,
         Err(dw_client::DwError::Api { ref error, .. }) if error == "invalid_grant" => {
             anyhow::bail!("Session expired or revoked. Run 'dw login' to re-authenticate.");
@@ -529,24 +626,22 @@ pub async fn ensure_valid_oauth_token(
         anyhow::bail!("OAuth server returned an empty access token while refreshing.");
     }
 
-    let mut credentials = credentials;
-    let (resolved_key, _) = config::resolve_account(Some(account_key), &config, &credentials)
-        .map_err(|error| anyhow::anyhow!(error))?;
-    let resolved_key = resolved_key.to_string();
     let expires_at = chrono::Utc::now()
         .timestamp()
         .saturating_add(token.expires_in);
-    let account = credentials.accounts.get_mut(&resolved_key).ok_or_else(|| {
-        anyhow::anyhow!("Account '{account_key}' disappeared while refreshing credentials.")
-    })?;
-    if let Some(refresh_token) = token.refresh_token {
-        account.refresh_token = Some(refresh_token);
-    }
-    account.access_token_expires_at = Some(expires_at);
     let access_token = token.access_token;
-    account.access_token = Some(access_token.clone());
-    config::save_credentials(&credentials)?;
-    Ok(access_token)
+    let rotated_refresh_token = token.refresh_token;
+    Credentials::update_with_lock(&lock, move |fresh| {
+        let account = fresh.accounts.get_mut(&resolved_key).ok_or_else(|| {
+            anyhow::anyhow!("Account '{account_key}' disappeared while refreshing credentials.")
+        })?;
+        if let Some(refresh_token) = rotated_refresh_token {
+            account.refresh_token = Some(refresh_token);
+        }
+        account.access_token_expires_at = Some(expires_at);
+        account.access_token = Some(access_token.clone());
+        Ok(access_token)
+    })
 }
 
 fn cached_access_token(account: &Account, now: i64, min_ttl_secs: i64) -> Option<String> {
@@ -558,59 +653,10 @@ fn cached_access_token(account: &Account, now: i64, min_ttl_secs: i64) -> Option
     (expires_at.saturating_sub(now) >= min_ttl_secs).then(|| token.clone())
 }
 
-#[cfg(unix)]
-struct CredentialsLock(std::fs::File);
-
-#[cfg(unix)]
-impl CredentialsLock {
-    fn acquire() -> anyhow::Result<Self> {
-        use std::os::fd::AsRawFd;
-        let path = config::ensure_config_dir()?.join("credentials.lock");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error()).context("Could not lock credentials file");
-        }
-        Ok(Self(file))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for CredentialsLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// Windows has no flock fallback here; retain atomic writes and a clear no-op lock.
-#[cfg(not(unix))]
-struct CredentialsLock(std::fs::File);
-
-#[cfg(not(unix))]
-impl CredentialsLock {
-    fn acquire() -> anyhow::Result<Self> {
-        let path = config::ensure_config_dir()?.join("credentials.lock");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        Ok(Self(file))
-    }
-}
-
 /// Print one dynamic credential, with no status text on stdout.
 pub async fn auth_token(
     account_override: Option<&str>,
     min_ttl_secs: i64,
-    base_url_override: Option<&str>,
     api_key_override: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(api_key) = api_key_override.filter(|key| !key.is_empty()) {
@@ -624,7 +670,7 @@ pub async fn auth_token(
         .map_err(|error| anyhow::anyhow!(error))?;
     let account_key = account_key.to_string();
     if account.auth_mode.as_deref() == Some("oauth") {
-        let token = ensure_valid_oauth_token(&account_key, min_ttl_secs, base_url_override).await?;
+        let token = ensure_valid_oauth_token(&account_key, min_ttl_secs).await?;
         println!("{token}");
         return Ok(());
     }
@@ -698,22 +744,24 @@ pub fn auth_status(account_override: Option<&str>, format: OutputFormat) -> anyh
 }
 
 /// Handle `dw logout`, revoking OAuth refresh grants before local removal.
-pub async fn logout(
-    args: &LogoutArgs,
-    config: &mut Config,
-    credentials: &mut Credentials,
-    base_url_override: Option<&str>,
-) -> anyhow::Result<()> {
+pub async fn logout(args: &LogoutArgs, config: &mut Config) -> anyhow::Result<()> {
+    // Serialize revocation and removal with token refresh so a rotated refresh
+    // token cannot be replaced by a stale startup snapshot.
+    let lock = config::CredentialsLock::acquire()?;
+    let credentials = Credentials::read_with_lock(&lock)?;
+
     if args.all {
         let accounts: Vec<_> = credentials
             .accounts
             .iter()
             .map(|(name, account)| (name.clone(), account.clone()))
             .collect();
-        revoke_accounts(&accounts, config, base_url_override).await;
-        credentials.accounts.clear();
+        revoke_accounts(&accounts).await;
+        Credentials::update_with_lock(&lock, |fresh| {
+            fresh.accounts.clear();
+            Ok(())
+        })?;
         config.active_account = None;
-        config::save_credentials(credentials)?;
         config::save_config(config)?;
         eprintln!("Logged out of all accounts. Local credentials removed.");
         return Ok(());
@@ -723,26 +771,27 @@ pub async fn logout(
         .account
         .as_deref()
         .or(config.active_account.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("No active account to log out of."))?;
+        .ok_or_else(|| anyhow::anyhow!("No active account to log out of."))?
+        .to_string();
     let account_name = credentials
         .accounts
         .keys()
-        .find(|key| key.eq_ignore_ascii_case(requested_name))
+        .find(|key| key.eq_ignore_ascii_case(&requested_name))
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found.", requested_name))?;
     let account = credentials.accounts[&account_name].clone();
-    revoke_accounts(
-        &[(account_name.clone(), account)],
-        config,
-        base_url_override,
-    )
-    .await;
+    revoke_accounts(&[(account_name.clone(), account)]).await;
 
-    credentials.accounts.remove(&account_name);
-    if config.active_account.as_deref() == Some(&account_name) {
-        config.active_account = credentials.accounts.keys().next().cloned();
-    }
-    config::save_credentials(credentials)?;
+    let next_active = Credentials::update_with_lock(&lock, |fresh| {
+        fresh.accounts.remove(&account_name);
+        let next_active = if config.active_account.as_deref() == Some(&account_name) {
+            fresh.accounts.keys().next().cloned()
+        } else {
+            config.active_account.clone()
+        };
+        Ok(next_active)
+    })?;
+    config.active_account = next_active;
     config::save_config(config)?;
     eprintln!(
         "Logged out of '{}'. Local credentials removed.",
@@ -751,16 +800,12 @@ pub async fn logout(
     Ok(())
 }
 
-async fn revoke_accounts(
-    accounts: &[(String, Account)],
-    config: &Config,
-    base_url_override: Option<&str>,
-) {
+async fn revoke_accounts(accounts: &[(String, Account)]) {
     for (name, account) in accounts {
         let Some(refresh_token) = account.refresh_token.as_deref() else {
             continue;
         };
-        let base_url = config::oauth_base_url(Some(account), config, base_url_override);
+        let base_url = config::account_oauth_base_url(account);
         let client_id = account
             .oauth_client_id
             .as_deref()
@@ -826,6 +871,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("CSRF state mismatch"));
+        let wrong_state_error =
+            parse_callback("/callback?error=access_denied&state=wrong", "expected").unwrap_err();
+        assert!(matches!(wrong_state_error, CallbackError::Retryable(_)));
+        let expected_state_error =
+            parse_callback("/callback?error=access_denied&state=expected", "expected").unwrap_err();
+        assert!(matches!(expected_state_error, CallbackError::Fatal(_)));
         assert!(parse_callback("/callback?code=dwa_test", "expected").is_err());
         assert!(parse_callback("/other?code=dwa_test&state=expected", "expected").is_err());
     }
