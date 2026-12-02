@@ -79,7 +79,10 @@ impl dw_client::TokenProvider for OAuthTokenProvider {
 
             let refreshed = commands::auth::ensure_valid_oauth_token(&self.account_name, 60)
                 .await
-                .map_err(|error| dw_client::DwError::Config(error.to_string()))?;
+                .map_err(|error| match error.downcast::<dw_client::DwError>() {
+                    Ok(dw_err) => dw_err,
+                    Err(other) => dw_client::DwError::Config(other.to_string()),
+                })?;
             let credentials = config::load_credentials();
             let account = credentials
                 .accounts
@@ -279,12 +282,6 @@ async fn run() -> anyhow::Result<()> {
             if let Some(api_key) = api_key_override {
                 account.inference_key = Some(api_key.clone());
                 account.platform_key = Some(api_key);
-            } else if account.auth_mode.as_deref() == Some("oauth") {
-                let token = commands::auth::ensure_valid_oauth_token(&account_name, 60).await?;
-                account.access_token = Some(token.clone());
-                account.inference_key = Some(token.clone());
-                account.platform_key = Some(token.clone());
-                account.api_key = token;
             }
             let client = build_client(&account, &config, &server_overrides, token_provider)?;
             let client_cfg = config.client.clone().unwrap_or_default();
@@ -463,5 +460,95 @@ async fn run() -> anyhow::Result<()> {
                 | Commands::Project(_) => unreachable!(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dw_client::TokenProvider as _;
+    use std::path::Path;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct HomeGuard(Option<std::ffi::OsString>);
+
+    impl HomeGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            // SAFETY: this unit test is the only test in the binary that changes
+            // process-wide credential lookup, and the guard restores it on drop.
+            unsafe { std::env::set_var("HOME", path) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the environment mutation made by `HomeGuard::set`.
+            unsafe {
+                if let Some(previous) = self.0.as_ref() {
+                    std::env::set_var("HOME", previous);
+                } else {
+                    std::env::remove_var("HOME");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_token_provider_preserves_transient_refresh_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": "temporarily_unavailable",
+                "error_description": "token service is temporarily unavailable"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let home = tempfile::TempDir::new().unwrap();
+        let _home_guard = HomeGuard::set(home.path());
+        let config_dir = home.path().join(".dw");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "active_account = \"default\"\ndefault_output = \"table\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config_dir.join("credentials.toml"),
+            format!(
+                r#"[accounts.default]
+display_name = "Jane Example"
+auth_mode = "oauth"
+refresh_token = "dwr_transient"
+access_token = "eyJ.expired.transient"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal"
+"#,
+                server.uri()
+            ),
+        )
+        .unwrap();
+
+        let provider = OAuthTokenProvider::new("default".to_string());
+        let error = provider
+            .bearer_token(dw_client::ApiSurface::Ai)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, dw_client::DwError::Api { status: 503, .. }),
+            "expected the original 503 response, got {error:?}"
+        );
+        assert!(
+            error.is_transient(),
+            "503 refresh errors must stay retryable"
+        );
+        server.verify().await;
     }
 }

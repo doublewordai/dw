@@ -507,12 +507,6 @@ async fn standalone_token_provider_supports_all_methods_and_both_surfaces() {
     );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 8);
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request.headers.contains_key("x-dw-internal-surface")),
-        "the internal surface marker must never be sent over the wire"
-    );
     server.verify().await;
 }
 
@@ -1086,11 +1080,12 @@ async fn project_run_refreshes_oauth_and_honors_explicit_api_key() {
             r#"display_name = "Jane Example"
 auth_mode = "oauth"
 refresh_token = "dwr_project"
-access_token = "eyJ.expired.access"
-access_token_expires_at = 1
+access_token = "eyJ.almost_expired.project"
+access_token_expires_at = {}
 oauth_client_id = "dw-cli"
 base_url = "{}"
 account_type = "personal""#,
+            chrono::Utc::now().timestamp() + 300,
             server.uri()
         ),
     );

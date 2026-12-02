@@ -28,6 +28,7 @@ pub struct StepDef {
 }
 
 const RUN_STATE_FILE: &str = ".dw-run.json";
+const PROJECT_STEP_MIN_OAUTH_TTL_SECS: i64 = 840;
 
 /// Persistent run state written during `run-all`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -1238,8 +1239,11 @@ async fn resolve_inference_key(
         Ok((account_key, account)) => {
             if account.auth_mode.as_deref() == Some("oauth") {
                 let account_key = account_key.to_string();
-                let token =
-                    crate::commands::auth::ensure_valid_oauth_token(&account_key, 60).await?;
+                let token = crate::commands::auth::ensure_valid_oauth_token(
+                    &account_key,
+                    PROJECT_STEP_MIN_OAUTH_TTL_SECS,
+                )
+                .await?;
                 Ok(Some(token))
             } else {
                 Ok(account

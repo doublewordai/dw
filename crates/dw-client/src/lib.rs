@@ -4,5 +4,5 @@ pub mod error;
 pub mod oauth;
 pub mod types;
 
-pub use client::{ApiSurface, DwClient, DwClientConfig, TokenProvider};
+pub use client::{ApiSurface, DwClient, DwClientConfig, DwRequest, TokenProvider};
 pub use error::DwError;

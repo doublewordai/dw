@@ -450,6 +450,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "http",
  "rand 0.9.3",
  "reqwest",
  "serde",

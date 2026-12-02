@@ -6,7 +6,6 @@ use std::time::Duration;
 const DEFAULT_AI_BASE_URL: &str = "https://api.doubleword.ai";
 const DEFAULT_ADMIN_BASE_URL: &str = "https://app.doubleword.ai";
 const USER_AGENT: &str = "dw-cli";
-const INTERNAL_SURFACE_HEADER: &str = "x-dw-internal-surface";
 
 /// Which API surface an endpoint targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +22,87 @@ pub trait TokenProvider: Send + Sync + std::fmt::Debug {
         &'a self,
         surface: ApiSurface,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, DwError>> + Send + 'a>>;
+}
+
+/// A request bound to a Doubleword API surface.
+///
+/// Requests can only be executed through [`DwClient`], which applies the
+/// appropriate static key or fresh provider token immediately before sending.
+#[derive(Debug)]
+pub struct DwRequest {
+    builder: reqwest::RequestBuilder,
+    surface: ApiSurface,
+}
+
+impl DwRequest {
+    pub fn header<K, V>(self, key: K, value: V) -> Self
+    where
+        reqwest::header::HeaderName: TryFrom<K>,
+        <reqwest::header::HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+        reqwest::header::HeaderValue: TryFrom<V>,
+        <reqwest::header::HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
+    {
+        Self {
+            builder: self.builder.header(key, value),
+            surface: self.surface,
+        }
+    }
+
+    pub fn headers(self, headers: HeaderMap) -> Self {
+        Self {
+            builder: self.builder.headers(headers),
+            surface: self.surface,
+        }
+    }
+
+    pub fn query<T: serde::Serialize + ?Sized>(self, query: &T) -> Self {
+        Self {
+            builder: self.builder.query(query),
+            surface: self.surface,
+        }
+    }
+
+    pub fn json<T: serde::Serialize + ?Sized>(self, json: &T) -> Self {
+        Self {
+            builder: self.builder.json(json),
+            surface: self.surface,
+        }
+    }
+
+    pub fn form<T: serde::Serialize + ?Sized>(self, form: &T) -> Self {
+        Self {
+            builder: self.builder.form(form),
+            surface: self.surface,
+        }
+    }
+
+    pub fn multipart(self, multipart: reqwest::multipart::Form) -> Self {
+        Self {
+            builder: self.builder.multipart(multipart),
+            surface: self.surface,
+        }
+    }
+
+    pub fn body<T: Into<reqwest::Body>>(self, body: T) -> Self {
+        Self {
+            builder: self.builder.body(body),
+            surface: self.surface,
+        }
+    }
+
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            builder: self.builder.timeout(timeout),
+            surface: self.surface,
+        }
+    }
+
+    fn try_clone(&self) -> Option<Self> {
+        self.builder.try_clone().map(|builder| Self {
+            builder,
+            surface: self.surface,
+        })
+    }
 }
 
 /// Configuration for the Doubleword API client.
@@ -216,73 +296,47 @@ impl DwClient {
         method: reqwest::Method,
         surface: ApiSurface,
         path: &str,
-    ) -> Result<reqwest::RequestBuilder, DwError> {
+    ) -> Result<DwRequest, DwError> {
         let url = format!("{}{}", self.base_url(surface), path);
-        let surface_name = match surface {
-            ApiSurface::Ai => "ai",
-            ApiSurface::Admin => "admin",
-        };
-        let request = self
-            .http
-            .request(method, &url)
-            .header(INTERNAL_SURFACE_HEADER, surface_name);
+        let builder = self.http.request(method, &url);
 
         // A dynamic provider takes precedence and supplies the token just before
         // execution. Only static-key clients need a key while building requests.
         if self.config.token_provider.is_some() {
-            return Ok(request);
+            return Ok(DwRequest { builder, surface });
         }
         let key = self.api_key(surface)?;
-        Ok(request.header(AUTHORIZATION, format!("Bearer {}", key)))
+        Ok(DwRequest {
+            builder: builder.header(AUTHORIZATION, format!("Bearer {}", key)),
+            surface,
+        })
     }
 
     /// Build a GET request to the given path on the specified surface.
-    pub fn get(&self, surface: ApiSurface, path: &str) -> Result<reqwest::RequestBuilder, DwError> {
+    pub fn get(&self, surface: ApiSurface, path: &str) -> Result<DwRequest, DwError> {
         self.request(reqwest::Method::GET, surface, path)
     }
 
     /// Build a POST request to the given path on the specified surface.
-    pub fn post(
-        &self,
-        surface: ApiSurface,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, DwError> {
+    pub fn post(&self, surface: ApiSurface, path: &str) -> Result<DwRequest, DwError> {
         self.request(reqwest::Method::POST, surface, path)
     }
 
     /// Build a DELETE request to the given path on the specified surface.
-    pub fn delete(
-        &self,
-        surface: ApiSurface,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, DwError> {
+    pub fn delete(&self, surface: ApiSurface, path: &str) -> Result<DwRequest, DwError> {
         self.request(reqwest::Method::DELETE, surface, path)
     }
 
     /// Build a PATCH request to the given path on the specified surface.
-    pub fn patch(
-        &self,
-        surface: ApiSurface,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, DwError> {
+    pub fn patch(&self, surface: ApiSurface, path: &str) -> Result<DwRequest, DwError> {
         self.request(reqwest::Method::PATCH, surface, path)
     }
 
     /// Build an executable request and replace its authorization with a fresh
-    /// provider token. The private surface marker is always removed.
-    async fn apply_fresh_token(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Request, DwError> {
-        let mut request = request.build()?;
-        let surface_header = request.headers_mut().remove(INTERNAL_SURFACE_HEADER);
-        let surface = match surface_header
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-        {
-            Some("admin") => ApiSurface::Admin,
-            _ => ApiSurface::Ai,
-        };
+    /// provider token.
+    async fn apply_fresh_token(&self, request: DwRequest) -> Result<reqwest::Request, DwError> {
+        let DwRequest { builder, surface } = request;
+        let mut request = builder.build()?;
 
         if let Some(provider) = self.config.token_provider.as_ref() {
             let fresh_token = provider.bearer_token(surface).await?;
@@ -298,10 +352,7 @@ impl DwClient {
     }
 
     /// Send a request with a fresh provider token, returning the raw response.
-    pub async fn send_raw(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, DwError> {
+    pub async fn send_raw(&self, request: DwRequest) -> Result<reqwest::Response, DwError> {
         let request = self.apply_fresh_token(request).await?;
         self.http.execute(request).await.map_err(Into::into)
     }
@@ -310,7 +361,7 @@ impl DwClient {
     /// Retries on transient errors (429, 5xx, network) up to `config.max_retries` times.
     pub async fn send<T: serde::de::DeserializeOwned>(
         &self,
-        request: reqwest::RequestBuilder,
+        request: DwRequest,
     ) -> Result<T, DwError> {
         let response = self.send_with_retry(request).await?;
         Ok(response.json().await?)
@@ -323,7 +374,7 @@ impl DwClient {
     /// explicit delay is provided, so callers can honor the suggested wait time.
     pub async fn send_once<T: serde::de::DeserializeOwned>(
         &self,
-        request: reqwest::RequestBuilder,
+        request: DwRequest,
     ) -> Result<T, DwError> {
         let response = self.send_raw(request).await?;
         if response.status().is_success() {
@@ -340,17 +391,14 @@ impl DwClient {
 
     /// Send a request and return raw bytes (for file content downloads).
     /// Retries on transient errors (429, 5xx, network) up to `config.max_retries` times.
-    pub async fn send_bytes(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<bytes::Bytes, DwError> {
+    pub async fn send_bytes(&self, request: DwRequest) -> Result<bytes::Bytes, DwError> {
         let response = self.send_with_retry(request).await?;
         Ok(response.bytes().await?)
     }
 
     /// Send a request expecting no response body (204, etc).
     /// Retries on transient errors (429, 5xx, network) up to `config.max_retries` times.
-    pub async fn send_empty(&self, request: reqwest::RequestBuilder) -> Result<(), DwError> {
+    pub async fn send_empty(&self, request: DwRequest) -> Result<(), DwError> {
         self.send_with_retry(request).await?;
         Ok(())
     }
@@ -398,10 +446,7 @@ impl DwClient {
     /// (e.g. file uploads) cannot be cloned and are never retried. Small JSON
     /// POST bodies can be cloned and may be retried — the server returns 409 on
     /// duplicate resource creation.
-    async fn send_with_retry(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, DwError> {
+    async fn send_with_retry(&self, request: DwRequest) -> Result<reqwest::Response, DwError> {
         let max_retries = self.config.max_retries.min(10);
 
         // Lazy cloning: keep at most one "next attempt" clone at a time
@@ -469,11 +514,6 @@ impl DwClient {
             }
             return Err(DwError::from_response(response).await);
         }
-    }
-
-    /// Get a reference to the underlying reqwest client (for streaming, etc).
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
     }
 
     /// Get the config.
