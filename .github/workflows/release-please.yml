@@ -12,13 +12,30 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
+    # Only main can use this environment, and it alone holds the
+    # doubleword-releaser App's key (synced from Infisical by the access repo).
+    # The org stops GITHUB_TOKEN opening pull requests, so release-please
+    # needs the App's token.
+    environment: release-please
+    permissions:
+      contents: read
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Mint a doubleword-releaser token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        id: app-token
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
         with:
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
