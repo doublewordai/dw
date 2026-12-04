@@ -28,6 +28,7 @@ pub struct StepDef {
 }
 
 const RUN_STATE_FILE: &str = ".dw-run.json";
+const PROJECT_STEP_MIN_OAUTH_TTL_SECS: i64 = 840;
 
 /// Persistent run state written during `run-all`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,10 +185,11 @@ pub fn setup() -> anyhow::Result<()> {
 
 /// Run a named step from dw.toml. The `account_override` is passed from the
 /// `--account` global flag so the subprocess gets the correct API key.
-pub fn run(
+pub async fn run(
     step: &str,
     extra_args: &[String],
     account_override: Option<&str>,
+    api_key_override: Option<&str>,
 ) -> anyhow::Result<()> {
     let loaded = load_manifest()?;
     let step_def = loaded.manifest.steps.get(step).ok_or_else(|| {
@@ -207,7 +209,7 @@ pub fn run(
         eprintln!("{}", desc);
     }
 
-    let api_key = resolve_inference_key(account_override)?;
+    let api_key = resolve_inference_key(account_override, api_key_override).await?;
     run_shell_command(&step_def.run, extra_args, &loaded.dir, api_key.as_deref())
 }
 
@@ -455,10 +457,16 @@ pub fn init(
 }
 
 /// Run all workflow steps sequentially (skipping setup), with state tracking.
-pub fn run_all(
+///
+/// For OAuth accounts, `DOUBLEWORD_API_KEY` injected into a child step is a
+/// 15-minute access token, refreshed before each step. A single child step
+/// that runs longer than 15 minutes should invoke `dw auth token` dynamically
+/// instead of continuing to reuse its original environment variable.
+pub async fn run_all(
     from: usize,
     continue_run: bool,
     account_override: Option<&str>,
+    api_key_override: Option<&str>,
 ) -> anyhow::Result<()> {
     let loaded = load_manifest()?;
     let workflow = loaded
@@ -555,13 +563,12 @@ pub fn run_all(
         }
     }
 
-    let api_key = resolve_inference_key(account_override)?;
-
     for (step_num, step) in &steps {
         if *step_num < start_from {
             continue;
         }
 
+        let api_key = resolve_inference_key(account_override, api_key_override).await?;
         eprintln!("\n[{}/{}] {}", step_num, total, step);
 
         match run_shell_command(step, &[], &loaded.dir, api_key.as_deref()) {
@@ -1218,11 +1225,34 @@ fn shell_escape_posix(arg: &str) -> String {
 ///
 /// Errors if an explicit `--account` override doesn't resolve (typo, missing).
 /// Returns `Ok(None)` when no active account is set and no override was given.
-fn resolve_inference_key(account_override: Option<&str>) -> anyhow::Result<Option<String>> {
+async fn resolve_inference_key(
+    account_override: Option<&str>,
+    api_key_override: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(api_key) = api_key_override.filter(|key| !key.is_empty()) {
+        return Ok(Some(api_key.to_string()));
+    }
+
     let config = crate::config::load_config();
     let credentials = crate::config::load_credentials();
     match crate::config::resolve_account(account_override, &config, &credentials) {
-        Ok((_, account)) => Ok(account.inference_key.clone()),
+        Ok((account_key, account)) => {
+            if account.auth_mode.as_deref() == Some("oauth") {
+                let account_key = account_key.to_string();
+                let token = crate::commands::auth::ensure_valid_oauth_token(
+                    &account_key,
+                    PROJECT_STEP_MIN_OAUTH_TTL_SECS,
+                )
+                .await?;
+                Ok(Some(token))
+            } else {
+                Ok(account
+                    .inference_key
+                    .clone()
+                    .filter(|key| !key.is_empty())
+                    .or_else(|| (!account.api_key.is_empty()).then(|| account.api_key.clone())))
+            }
+        }
         Err(e) if account_override.is_some() => {
             anyhow::bail!("{}", e)
         }

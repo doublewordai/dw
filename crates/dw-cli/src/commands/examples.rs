@@ -105,7 +105,10 @@ pub async fn clone_example(name: &str, dir: Option<&Path>) -> anyhow::Result<()>
 
     let tarball_url = format!("{}/repos/{}/tarball/main", GITHUB_API_BASE, EXAMPLES_REPO);
 
-    let client = reqwest::Client::new();
+    let client = dw_client::tls::client_builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
     let response = client
         .get(&tarball_url)
         .header("User-Agent", "dw-cli")

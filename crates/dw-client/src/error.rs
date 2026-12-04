@@ -61,6 +61,10 @@ pub enum DwError {
     #[error("Invalid URL: {0}")]
     Url(#[from] url::ParseError),
 
+    /// Client configuration or dynamic credential loading failed.
+    #[error("Configuration error: {0}")]
+    Config(String),
+
     /// No API key configured for the required endpoint type.
     #[error("No {key_type} API key configured. {hint}")]
     MissingKey { key_type: String, hint: String },

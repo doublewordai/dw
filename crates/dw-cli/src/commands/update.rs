@@ -7,7 +7,7 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Build a shared HTTP client with timeouts for update operations.
 fn http_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(dw_client::tls::client_builder()
         .user_agent("dw-cli")
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(10))
