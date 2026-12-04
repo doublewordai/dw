@@ -14,7 +14,7 @@ const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn oauth_http_client() -> Result<reqwest::Client, DwError> {
-    reqwest::Client::builder()
+    crate::tls::client_builder()
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .build()

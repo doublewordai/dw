@@ -248,7 +248,7 @@ impl DwClient {
                 .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
         );
 
-        let http = reqwest::Client::builder()
+        let http = crate::tls::client_builder()
             .user_agent(format!("{}/{}", USER_AGENT, config.cli_version))
             .default_headers(default_headers)
             .timeout(config.timeout)
@@ -306,8 +306,12 @@ impl DwClient {
             return Ok(DwRequest { builder, surface });
         }
         let key = self.api_key(surface)?;
+        let mut auth_value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|error| {
+            DwError::Config(format!("Invalid API key for Authorization header: {error}"))
+        })?;
+        auth_value.set_sensitive(true);
         Ok(DwRequest {
-            builder: builder.header(AUTHORIZATION, format!("Bearer {}", key)),
+            builder: builder.header(AUTHORIZATION, auth_value),
             surface,
         })
     }
@@ -340,12 +344,13 @@ impl DwClient {
 
         if let Some(provider) = self.config.token_provider.as_ref() {
             let fresh_token = provider.bearer_token(surface).await?;
-            let value =
+            let mut value =
                 HeaderValue::from_str(&format!("Bearer {fresh_token}")).map_err(|error| {
                     DwError::Config(format!(
                         "Token provider returned an invalid bearer token: {error}"
                     ))
                 })?;
+            value.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, value);
         }
         Ok(request)
@@ -529,5 +534,91 @@ impl DwClient {
     /// Check if an inference key is configured.
     pub fn has_inference_key(&self) -> bool {
         self.config.inference_key.is_some() || self.config.token_provider.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn synthetic_ml_dsa_87_jwt() -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ML-DSA-87","typ":"JWT","kid":"pqc-2026"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"33333333-3333-3333-3333-333333333333","org_id":"11111111-1111-1111-1111-111111111111","scope":"inference batches files models:read profile offline_access","exp":1999999999}"#,
+        );
+        // FIPS 204 ML-DSA-87 signature is 4,627 bytes (~6,170 base64url chars -> ~6.5 KiB JWT).
+        let sig = URL_SAFE_NO_PAD.encode(vec![0xa5u8; 4627]);
+        let token = format!("{header}.{payload}.{sig}");
+        assert!(
+            token.len() > 6400,
+            "expected ~6.5 KiB ML-DSA-87 JWT, got {}",
+            token.len()
+        );
+        token
+    }
+
+    #[derive(Debug)]
+    struct FixedTokenProvider(String);
+
+    impl TokenProvider for FixedTokenProvider {
+        fn bearer_token<'a>(
+            &'a self,
+            _surface: ApiSurface,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, DwError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(self.0.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_large_pqc_ml_dsa_87_bearer_tokens_and_marks_header_sensitive() {
+        let server = MockServer::start().await;
+        let pqc_jwt = synthetic_ml_dsa_87_jwt();
+        let expected_auth = format!("Bearer {pqc_jwt}");
+
+        Mock::given(method("GET"))
+            .and(path("/ai/v1/models"))
+            .and(header("authorization", expected_auth.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let static_client = DwClient::new(
+            DwClientConfig::builder()
+                .ai_base_url(server.uri())
+                .inference_key(pqc_jwt.clone())
+                .build(),
+        )
+        .unwrap();
+        let req = static_client.get(ApiSurface::Ai, "/ai/v1/models").unwrap();
+        assert!(
+            !format!("{req:?}").contains(&pqc_jwt),
+            "Authorization header must be marked sensitive in Debug output"
+        );
+        let resp: serde_json::Value = static_client.send(req).await.unwrap();
+        assert_eq!(resp["ok"], true);
+
+        let dynamic_client = DwClient::new(
+            DwClientConfig::builder()
+                .ai_base_url(server.uri())
+                .token_provider(Arc::new(FixedTokenProvider(pqc_jwt.clone())))
+                .build(),
+        )
+        .unwrap();
+        let built = dynamic_client
+            .apply_fresh_token(dynamic_client.get(ApiSurface::Ai, "/ai/v1/models").unwrap())
+            .await
+            .unwrap();
+        assert!(built.headers().get(AUTHORIZATION).unwrap().is_sensitive());
+        let resp: serde_json::Value = dynamic_client
+            .send(dynamic_client.get(ApiSurface::Ai, "/ai/v1/models").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        server.verify().await;
     }
 }

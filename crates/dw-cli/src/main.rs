@@ -18,6 +18,7 @@ use std::sync::Arc;
 async fn main() {
     // Exit cleanly on broken pipe (e.g. `dw files list | head -1`)
     reset_sigpipe();
+    dw_client::tls::install_pqc_crypto_provider();
 
     if let Err(e) = run().await {
         eprintln!("Error: {}", e);

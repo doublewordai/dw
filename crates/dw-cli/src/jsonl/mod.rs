@@ -268,7 +268,11 @@ async fn encode_image_to_data_uri(url: &str) -> anyhow::Result<Option<String>> {
 
     let (bytes, mime_type) = if url.starts_with("http://") || url.starts_with("https://") {
         // Download from URL
-        let response = reqwest::get(url).await?;
+        let client = dw_client::tls::client_builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        let response = client.get(url).send().await?;
         let content_type = response
             .headers()
             .get("content-type")

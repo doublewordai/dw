@@ -35,6 +35,16 @@ impl dw_client::TokenProvider for RecordingTokenProvider {
     }
 }
 
+async fn loopback_get(url: impl reqwest::IntoUrl) -> reqwest::Response {
+    dw_client::tls::client_builder()
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap()
+}
+
 fn dw_command(home: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_dw"));
     command
@@ -160,7 +170,7 @@ async fn browser_login_completes_pkce_and_saves_oauth_account() {
         query["redirect_uri"],
         urlencoding::encode(&query["state"])
     );
-    let response = reqwest::get(callback_url).await.unwrap();
+    let response = loopback_get(callback_url).await;
     assert_eq!(response.status(), 200);
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
@@ -801,10 +811,9 @@ async fn callback_listener_ignores_idle_and_wrong_state_requests() {
         "{}?error=access_denied&error_description=attacker&state=wrong-state",
         query["redirect_uri"]
     );
-    let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(wrong_state))
+    let response = tokio::time::timeout(Duration::from_secs(10), loopback_get(wrong_state))
         .await
-        .expect("wrong-state callback was not handled after the idle connection")
-        .unwrap();
+        .expect("wrong-state callback was not handled after the idle connection");
     assert_eq!(response.status(), 400);
 
     let favicon = format!(
@@ -812,14 +821,14 @@ async fn callback_listener_ignores_idle_and_wrong_state_requests() {
         redirect_url.host_str().unwrap(),
         redirect_url.port().unwrap()
     );
-    assert_eq!(reqwest::get(favicon).await.unwrap().status(), 400);
+    assert_eq!(loopback_get(favicon).await.status(), 400);
 
     let callback_url = format!(
         "{}?code=dwa_after_noise&state={}",
         query["redirect_uri"],
         urlencoding::encode(&query["state"])
     );
-    assert_eq!(reqwest::get(callback_url).await.unwrap().status(), 200);
+    assert_eq!(loopback_get(callback_url).await.status(), 200);
     let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
         .await
         .expect("login did not finish after the valid callback")
@@ -1125,5 +1134,94 @@ account_type = "personal""#,
         std::fs::read_to_string(project.path().join("project-token.txt")).unwrap(),
         "sk-explicit-project"
     );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn large_pqc_ml_dsa_87_jwt_works_across_refresh_cache_auth_token_and_bearer_headers() {
+    let server = MockServer::start().await;
+    let header_b64 = URL_SAFE_NO_PAD.encode(r#"{"alg":"ML-DSA-87","typ":"JWT","kid":"dw-pqc-1"}"#);
+    let payload_b64 = URL_SAFE_NO_PAD.encode(format!(
+        r#"{{"sub":"{USER_ID}","org_id":"{ORG_ID}","scope":"inference batches files models:read profile offline_access"}}"#
+    ));
+    // 4,627-byte ML-DSA-87 signature -> ~6.5 KiB total JWT.
+    let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0x7bu8; 4627]);
+    let pqc_access_token = format!("{header_b64}.{payload_b64}.{sig_b64}");
+    assert!(pqc_access_token.len() > 6400);
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_pqc_initial",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json(&pqc_access_token, "dwr_pqc_rotated")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/users/current"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {pqc_access_token}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": USER_ID,
+            "username": "jane",
+            "email": "jane@example.com",
+            "display_name": "Jane Example"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+user_id = "{USER_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_pqc_initial"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+
+    // 1. Refresh mints & persists the ~6.5 KiB ML-DSA-87 JWT cleanly.
+    let refreshed = output_with_timeout(dw_command(home.path()).args(["auth", "token"]), 10).await;
+    assert_success(&refreshed);
+    assert_eq!(
+        String::from_utf8(refreshed.stdout).unwrap(),
+        format!("{pqc_access_token}\n")
+    );
+
+    // 2. Subsequent `dw auth token` serves the cached ~6.5 KiB JWT without hitting `/oauth/token`.
+    let cached = output_with_timeout(dw_command(home.path()).args(["auth", "token"]), 10).await;
+    assert_success(&cached);
+    assert_eq!(
+        String::from_utf8(cached.stdout).unwrap(),
+        format!("{pqc_access_token}\n")
+    );
+
+    // 3. `dw whoami` sends the full ~6.5 KiB `Authorization: Bearer ...` header cleanly.
+    let whoami = output_with_timeout(
+        dw_command(home.path())
+            .args(["whoami", "--server-admin"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&whoami);
+    assert!(String::from_utf8_lossy(&whoami.stdout).contains("Jane Example"));
+
     server.verify().await;
 }

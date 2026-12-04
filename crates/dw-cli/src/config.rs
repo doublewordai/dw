@@ -547,4 +547,42 @@ refresh_token = "dwr_test"
         assert!(encoded.contains("access_token_expires_at = 1764603300"));
         assert!(!encoded.contains("platform_key ="));
     }
+
+    #[test]
+    fn large_pqc_ml_dsa_87_access_token_round_trips_in_credentials_toml() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ML-DSA-87","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"33333333-3333-3333-3333-333333333333","scope":"inference batches files models:read profile offline_access"}"#,
+        );
+        let sig = URL_SAFE_NO_PAD.encode(vec![0x5au8; 4627]);
+        let pqc_jwt = format!("{header}.{payload}.{sig}");
+        assert!(pqc_jwt.len() > 6300);
+
+        let mut creds = Credentials::default();
+        creds.accounts.insert(
+            "default".to_string(),
+            Account {
+                display_name: "PQC User".to_string(),
+                auth_mode: Some("oauth".to_string()),
+                refresh_token: Some("dwr_compact_refresh_secret".to_string()),
+                access_token: Some(pqc_jwt.clone()),
+                access_token_expires_at: Some(1_900_000_000),
+                account_type: "personal".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let encoded = toml::to_string_pretty(&creds).unwrap();
+        let decoded: Credentials = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.accounts["default"].access_token.as_deref(),
+            Some(pqc_jwt.as_str())
+        );
+        assert_eq!(
+            decoded.accounts["default"].refresh_token.as_deref(),
+            Some("dwr_compact_refresh_secret")
+        );
+    }
 }
