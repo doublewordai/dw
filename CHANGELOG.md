@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.26](https://github.com/doublewordai/dw/compare/v0.1.25...v0.1.26) (2026-12-07)
+
+
+### Features
+
+* **auth:** add OAuth 2.0 PKCE and device login plus dw auth token helper ([#74](https://github.com/doublewordai/dw/issues/74)) ([24e56ee](https://github.com/doublewordai/dw/commit/24e56ee01b7a0def07a5fa3aaa8b77ec00e5205f))
+
 ## [0.1.25](https://github.com/doublewordai/dw/compare/v0.1.24...v0.1.25) (2026-08-23)
 
 
