@@ -480,4 +480,149 @@ mod tests {
         let negotiated = server_task.await.unwrap();
         assert_eq!(u16::from(negotiated), SECP384R1_MLKEM1024_CODEPOINT);
     }
+
+    fn der_to_pem(label: &str, der: &[u8]) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
+    fn find_openssl_with_secp384r1_mlkem1024() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(explicit) = std::env::var_os("OPENSSL_BIN") {
+            candidates.push(std::path::PathBuf::from(explicit));
+        }
+        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/openssl"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/openssl"));
+        candidates.push(std::path::PathBuf::from("openssl"));
+
+        for bin in candidates {
+            let Ok(output) = std::process::Command::new(&bin)
+                .args(["list", "-tls-groups"])
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let groups = String::from_utf8_lossy(&output.stdout);
+            if groups
+                .split([':', ' ', '\n', '\r', '\t'])
+                .any(|g| g == "SecP384r1MLKEM1024")
+            {
+                return Some(bin);
+            }
+        }
+        None
+    }
+
+    /// Independent wire-level RFC 10024 / SP 800-56C rev 2 interoperability test against
+    /// OpenSSL 3.5+ (`openssl s_server -tls1_3 -groups SecP384r1MLKEM1024`).
+    ///
+    /// Verifies that our custom `SecP384r1MlKem1024` (`0x11ed`) `SupportedKxGroup` agrees on
+    /// key-share concatenation (`secp384r1 || mlkem1024`) and shared-secret derivation
+    /// (`Z' = Z_secp384r1 || Z_mlkem1024`) with an independent TLS 1.3 implementation.
+    #[tokio::test]
+    async fn interop_with_independent_openssl_s_server_secp384r1_mlkem1024() {
+        let Some(openssl_bin) = find_openssl_with_secp384r1_mlkem1024() else {
+            eprintln!(
+                "skipping OpenSSL SecP384r1MLKEM1024 interop test: no OpenSSL 3.5+ binary with SecP384r1MLKEM1024 found"
+            );
+            return;
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("dw-pqc-openssl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cert_path = tmp_dir.join("server.pem");
+        let key_path = tmp_dir.join("server.key");
+        std::fs::write(&cert_path, der_to_pem("CERTIFICATE", SERVER_CERT_DER)).unwrap();
+        std::fs::write(&key_path, der_to_pem("PRIVATE KEY", SERVER_KEY_DER)).unwrap();
+
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(&openssl_bin)
+            .args([
+                "s_server",
+                "-tls1_3",
+                "-groups",
+                "SecP384r1MLKEM1024",
+                "-cert",
+                cert_path.to_str().unwrap(),
+                "-key",
+                key_path.to_str().unwrap(),
+                "-www",
+                "-naccept",
+                "1",
+                "-accept",
+                &format!("127.0.0.1:{port}"),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn openssl s_server");
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .use_preconfigured_tls(pqc_client_config_with_roots(test_root_store()))
+            .resolve(
+                "localhost",
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            )
+            .build()
+            .unwrap();
+
+        let url = format!("https://localhost:{port}/");
+        let mut last_err = None;
+        let mut body = None;
+        for _ in 0..40 {
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut stderr = String::new();
+                if let Some(mut err_pipe) = child.stderr.take() {
+                    let _ = err_pipe.read_to_string(&mut stderr);
+                }
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                panic!("openssl s_server exited prematurely ({status}): {stderr}");
+            }
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                    body = Some(resp.text().await.unwrap());
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let html = body.unwrap_or_else(|| {
+            panic!(
+                "failed to complete SecP384r1MLKEM1024 TLS 1.3 handshake against {:?}: {:?}",
+                openssl_bin, last_err
+            )
+        });
+        assert!(
+            html.contains("TLSv1.3"),
+            "expected TLSv1.3 in openssl s_server -www diagnostic page, got:\n{html}"
+        );
+        assert!(
+            html.contains("SecP384r1MLKEM1024"),
+            "expected Negotiated TLS1.3 group SecP384r1MLKEM1024 in openssl s_server -www output, got:\n{html}"
+        );
+    }
 }
