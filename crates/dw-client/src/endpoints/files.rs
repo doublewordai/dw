@@ -83,7 +83,7 @@ impl DwClient {
         }
 
         let request = self.get(ApiSurface::Ai, &url)?;
-        let response = request.send().await?;
+        let response = self.send_raw(request).await?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             if offset == 0 {

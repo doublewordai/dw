@@ -85,59 +85,56 @@ pub fn list(config: &Config, credentials: &Credentials, _format: OutputFormat) {
     }
 }
 
-pub fn switch(name: &str, config: &mut Config, credentials: &Credentials) -> anyhow::Result<()> {
-    let key = resolve_name(name, credentials)?;
+pub fn switch(name: &str, config: &mut Config) -> anyhow::Result<()> {
+    let key = Credentials::update_locked(|fresh| resolve_name(name, fresh))?;
     config.active_account = Some(key.clone());
     config::save_config(config)?;
     eprintln!("Switched to account: {}", key);
     Ok(())
 }
 
-pub fn rename(
-    current: &str,
-    new: &str,
-    config: &mut Config,
-    credentials: &mut Credentials,
-) -> anyhow::Result<()> {
+pub fn rename(current: &str, new: &str, config: &mut Config) -> anyhow::Result<()> {
     let new = validate_name(new)?;
-    let key = resolve_name(current, credentials)?;
+    let key = Credentials::update_locked(|fresh| {
+        let key = resolve_name(current, fresh)?;
 
-    // Case-insensitive uniqueness check (allow case-only rename of the same account)
-    if credentials
-        .accounts
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case(&new) && !k.eq_ignore_ascii_case(&key))
-    {
-        anyhow::bail!("Account '{}' already exists.", new);
-    }
+        // Case-insensitive uniqueness check (allow case-only rename of the same account)
+        if fresh
+            .accounts
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&new) && !k.eq_ignore_ascii_case(&key))
+        {
+            anyhow::bail!("Account '{}' already exists.", new);
+        }
 
-    let account = credentials.accounts.remove(&key).unwrap();
-    credentials.accounts.insert(new.clone(), account);
+        let account = fresh.accounts.remove(&key).ok_or_else(|| {
+            anyhow::anyhow!("Account '{}' disappeared while renaming it.", current)
+        })?;
+        fresh.accounts.insert(new.clone(), account);
+        Ok(key)
+    })?;
 
     if config.active_account.as_deref() == Some(&*key) {
         config.active_account = Some(new.clone());
     }
-
-    config::save_credentials(credentials)?;
     config::save_config(config)?;
     eprintln!("Renamed '{}' → '{}'", key, new);
     Ok(())
 }
 
-pub fn remove(
-    name: &str,
-    config: &mut Config,
-    credentials: &mut Credentials,
-) -> anyhow::Result<()> {
-    let key = resolve_name(name, credentials)?;
+pub fn remove(name: &str, config: &mut Config) -> anyhow::Result<()> {
+    let (key, next_active) = Credentials::update_locked(|fresh| {
+        let key = resolve_name(name, fresh)?;
+        fresh.accounts.remove(&key);
+        let next_active = if config.active_account.as_deref() == Some(key.as_str()) {
+            fresh.accounts.keys().next().cloned()
+        } else {
+            config.active_account.clone()
+        };
+        Ok((key, next_active))
+    })?;
 
-    credentials.accounts.remove(&key);
-
-    if config.active_account.as_deref() == Some(key.as_str()) {
-        config.active_account = credentials.accounts.keys().next().cloned();
-    }
-
-    config::save_credentials(credentials)?;
+    config.active_account = next_active;
     config::save_config(config)?;
     eprintln!("Removed account: {}", key);
     Ok(())

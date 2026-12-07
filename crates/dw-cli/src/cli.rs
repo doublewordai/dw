@@ -36,6 +36,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub account: Option<String>,
 
+    /// Explicit API key override (also read from DW_API_KEY).
+    #[arg(long, global = true, env = "DW_API_KEY", hide_env_values = true)]
+    pub api_key: Option<String>,
+
+    /// Override both server URLs and the OAuth base URL (also read from DW_BASE_URL).
+    #[arg(long, global = true, env = "DW_BASE_URL")]
+    pub base_url: Option<String>,
+
     /// Override both server URLs (inference + admin) to point to a single host.
     #[arg(long, global = true)]
     pub server: Option<String>,
@@ -56,6 +64,10 @@ pub enum Commands {
 
     /// Remove stored credentials.
     Logout(LogoutArgs),
+
+    /// Dynamic credentials and authentication status for coding harnesses.
+    #[command(subcommand)]
+    Auth(AuthCommands),
 
     /// Show the currently authenticated user.
     Whoami,
@@ -101,7 +113,7 @@ pub enum Commands {
     Examples(ExampleCommands),
 
     /// Run project steps defined in dw.toml.
-    #[command(subcommand)]
+    #[command(subcommand, after_help = PROJECT_AFTER_HELP)]
     Project(ProjectCommands),
 
     /// Update dw to the latest release.
@@ -115,21 +127,46 @@ pub enum Commands {
     Completions(CompletionsArgs),
 }
 
+const PROJECT_AFTER_HELP: &str = "\
+OAuth access tokens:
+  DOUBLEWORD_API_KEY is a 15-minute access token for OAuth accounts;
+  run-all refreshes it before each step. A single child step running longer
+  than 15 minutes should invoke `dw auth token` dynamically for a fresh token.";
+
 // --- Login / Logout ---
 
 #[derive(clap::Args)]
 pub struct LoginArgs {
-    /// Authenticate with an API key instead of browser flow.
+    /// Use RFC 8628 device authorization instead of a loopback callback.
     #[arg(long)]
-    pub api_key: Option<String>,
+    pub device: bool,
+
+    /// Do not launch a browser; print the verification URL instead.
+    #[arg(long)]
+    pub no_browser: bool,
 
     /// Login within an organization context.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "device")]
     pub org: Option<String>,
 
     /// Custom name for this account (overrides auto-generated name).
     #[arg(long, value_name = "NAME")]
     pub r#as: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum AuthCommands {
+    /// Print exactly one usable API credential to stdout for coding harnesses.
+    Token(AuthTokenArgs),
+    /// Show the selected account, auth mode, billing org, and token expiry.
+    Status,
+}
+
+#[derive(clap::Args)]
+pub struct AuthTokenArgs {
+    /// Refresh when the cached token has less than this many seconds remaining.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(i64).range(0..))]
+    pub min_ttl: i64,
 }
 
 #[derive(clap::Args)]
@@ -650,6 +687,9 @@ pub enum ProjectCommands {
     /// Run project setup (e.g. install dependencies).
     Setup,
     /// Run a named project step from dw.toml.
+    ///
+    /// For OAuth accounts, DOUBLEWORD_API_KEY is a 15-minute access token.
+    /// Longer-running child steps should invoke `dw auth token` dynamically.
     Run {
         /// Step name (e.g. "prepare", "analyze").
         step: String,
@@ -658,6 +698,9 @@ pub enum ProjectCommands {
         args: Vec<String>,
     },
     /// Run all workflow steps sequentially (skips `dw project setup`).
+    ///
+    /// Refreshes the 15-minute OAuth DOUBLEWORD_API_KEY before each step.
+    /// A child step running over 15 minutes should invoke `dw auth token`.
     RunAll {
         /// Start from step N (1-indexed, skips earlier steps).
         #[arg(long, default_value = "1")]

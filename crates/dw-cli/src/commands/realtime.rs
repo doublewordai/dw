@@ -63,7 +63,7 @@ pub async fn run(client: &DwClient, args: &RealtimeArgs) -> anyhow::Result<()> {
         // Streaming: process SSE events incrementally as bytes arrive
         use futures_util::StreamExt;
 
-        let response = request.send().await?;
+        let response = client.send_raw(request).await?;
 
         if !response.status().is_success() {
             let err = dw_client::DwError::from_response(response).await;

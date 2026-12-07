@@ -1,6 +1,11 @@
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const DEFAULT_ADMIN_URL: &str = "https://app.doubleword.ai";
+static CREDENTIALS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Global CLI configuration stored in ~/.dw/config.toml.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -91,7 +96,7 @@ fn default_ai_url() -> String {
 }
 
 fn default_admin_url() -> String {
-    "https://app.doubleword.ai".to_string()
+    DEFAULT_ADMIN_URL.to_string()
 }
 
 impl Default for ServerConfig {
@@ -110,8 +115,52 @@ pub struct Credentials {
     pub accounts: BTreeMap<String, Account>,
 }
 
+impl Credentials {
+    /// Mutate credentials using a fresh, exclusively locked snapshot.
+    ///
+    /// The lock is acquired before reading so a mutation can never write a
+    /// startup-time snapshot over tokens rotated by another CLI process.
+    pub fn update_locked<F, R>(f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut Credentials) -> anyhow::Result<R>,
+    {
+        let lock = CredentialsLock::acquire()?;
+        Self::update_with_lock(&lock, f)
+    }
+
+    /// Re-read and mutate credentials while the caller retains an existing lock.
+    /// This is used by OAuth flows that must hold the lock across an HTTP call.
+    pub(crate) fn update_with_lock<F, R>(_lock: &CredentialsLock, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&mut Credentials) -> anyhow::Result<R>,
+    {
+        let mut fresh = Self::read_fresh()?;
+        let result = f(&mut fresh)?;
+        save_credentials(&fresh)?;
+        Ok(result)
+    }
+
+    /// Read a fresh snapshot while holding the credentials lock.
+    pub(crate) fn read_with_lock(_lock: &CredentialsLock) -> anyhow::Result<Self> {
+        Self::read_fresh()
+    }
+
+    fn read_fresh() -> anyhow::Result<Self> {
+        let path = config_dir().join("credentials.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(contents) => toml::from_str(&contents)
+                .map_err(|error| anyhow::anyhow!("Could not parse {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
+        }
+    }
+}
+
 /// A stored account (personal or org-scoped).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Fields added for OAuth are optional/defaulted so credentials written by
+/// older versions continue to load without migration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Account {
     #[serde(default)]
     pub display_name: String,
@@ -119,6 +168,9 @@ pub struct Account {
     pub user_id: String,
     #[serde(default)]
     pub email: String,
+    /// Legacy single-key credential. Existing files used `inference_key` instead.
+    #[serde(default)]
+    pub api_key: String,
     #[serde(default)]
     pub inference_key: Option<String>,
     #[serde(default)]
@@ -127,6 +179,23 @@ pub struct Account {
     pub platform_key: Option<String>,
     #[serde(default)]
     pub platform_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    /// Access-token expiry as Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// OAuth/admin base URL used for refresh and revocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional per-account inference URL, primarily for development servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_base_url: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
     /// "personal" or "organization"
@@ -136,6 +205,10 @@ pub struct Account {
     #[serde(default)]
     pub org_name: Option<String>,
 }
+
+/// Descriptive alias for consumers that refer to the credentials schema type.
+#[allow(dead_code)]
+pub type AccountCredentials = Account;
 
 fn default_account_type() -> String {
     "personal".to_string()
@@ -198,22 +271,89 @@ pub fn load_credentials() -> Credentials {
     load_toml_file(&path).unwrap_or_default()
 }
 
-/// Save credentials to ~/.dw/credentials.toml with restricted permissions.
+/// Save credentials atomically with owner-only permissions.
+///
+/// Readers either see the previous complete TOML document or the new one,
+/// never a partially-written file while a rotated token is being persisted.
 pub fn save_credentials(creds: &Credentials) -> std::io::Result<()> {
     let dir = ensure_config_dir()?;
     let path = dir.join("credentials.toml");
+    let temp_path = dir.join(format!(
+        ".credentials.toml.tmp.{}.{}",
+        std::process::id(),
+        CREDENTIALS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let contents = toml::to_string_pretty(creds)
         .map_err(|e| std::io::Error::other(format!("TOML serialize error: {e}")))?;
-    std::fs::write(&path, &contents)?;
 
-    // Set file permissions to 0600 (owner read/write only)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, &path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
+    result
+}
 
-    Ok(())
+/// Exclusive inter-process lock for credential read-modify-write operations.
+pub(crate) struct CredentialsLock(std::fs::File);
+
+impl CredentialsLock {
+    pub(crate) fn acquire() -> anyhow::Result<Self> {
+        let path = ensure_config_dir()?.join("credentials.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("Could not lock credentials file");
+            }
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CredentialsLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.0;
+        }
+    }
 }
 
 /// Resolve the active account from CLI flag, config, or error.
@@ -274,6 +414,7 @@ pub fn build_client(
     account: &Account,
     config: &Config,
     overrides: &ServerOverrides,
+    token_provider: Option<std::sync::Arc<dyn dw_client::TokenProvider>>,
 ) -> Result<dw_client::DwClient, dw_client::DwError> {
     let servers = config.servers.as_ref().cloned().unwrap_or_default();
 
@@ -281,14 +422,16 @@ pub fn build_client(
     let ai_base_url = overrides
         .ai
         .or(overrides.both)
-        .map(|s| s.to_string())
+        .map(str::to_string)
+        .or_else(|| account.ai_base_url.clone())
         .unwrap_or(servers.ai);
 
-    // --server-admin > --server > config > default
+    // --server-admin > --server/--base-url > account > config > default
     let admin_base_url = overrides
         .admin
         .or(overrides.both)
-        .map(|s| s.to_string())
+        .map(str::to_string)
+        .or_else(|| account.base_url.clone())
         .unwrap_or(servers.admin);
 
     let client_config = config.client.as_ref().cloned().unwrap_or_default();
@@ -304,14 +447,52 @@ pub fn build_client(
         ))
         .max_retries(client_config.max_retries);
 
-    if let Some(ref key) = account.inference_key {
+    if let Some(key) = account
+        .inference_key
+        .as_ref()
+        .filter(|key| !key.is_empty())
+        .or_else(|| (!account.api_key.is_empty()).then_some(&account.api_key))
+    {
         builder = builder.inference_key(key.clone());
     }
     if let Some(ref key) = account.platform_key {
         builder = builder.platform_key(key.clone());
     }
+    if let Some(provider) = token_provider {
+        builder = builder.token_provider(provider);
+    }
 
     dw_client::DwClient::new(builder.build())
+}
+
+/// Resolve the OAuth/admin base URL with the same precedence as client creation.
+pub fn oauth_base_url(
+    account: Option<&Account>,
+    config: &Config,
+    base_url_override: Option<&str>,
+) -> String {
+    base_url_override
+        .map(str::to_string)
+        .or_else(|| account.and_then(|a| a.base_url.clone()))
+        .or_else(|| config.servers.as_ref().map(|s| s.admin.clone()))
+        .unwrap_or_else(default_admin_url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Resolve the server that owns an account's refresh token.
+///
+/// Refresh and revocation deliberately ignore CLI/environment URL overrides:
+/// sending a stored refresh token to another host could disclose it.
+pub fn account_oauth_base_url(account: &Account) -> String {
+    account
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(DEFAULT_ADMIN_URL)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -322,5 +503,86 @@ fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
             eprintln!("Warning: could not parse {}: {}", path.display(), e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_credentials_deserialize_without_oauth_fields() {
+        let credentials: Credentials = toml::from_str(
+            r#"
+[accounts.default]
+display_name = "Legacy"
+user_id = "33333333-3333-3333-3333-333333333333"
+email = "jane@example.com"
+inference_key = "sk-legacy"
+account_type = "personal"
+"#,
+        )
+        .unwrap();
+        let account = &credentials.accounts["default"];
+        assert!(account.api_key.is_empty());
+        assert_eq!(account.inference_key.as_deref(), Some("sk-legacy"));
+        assert_eq!(account.auth_mode, None);
+        assert_eq!(account.refresh_token, None);
+        assert_eq!(account.access_token_expires_at, None);
+    }
+
+    #[test]
+    fn access_token_expiry_round_trips() {
+        let account: Account = toml::from_str(
+            r#"
+auth_mode = "oauth"
+access_token = "eyJ.test.token"
+access_token_expires_at = 1764603300
+refresh_token = "dwr_test"
+"#,
+        )
+        .unwrap();
+        assert_eq!(account.access_token_expires_at, Some(1764603300));
+        let encoded = toml::to_string(&account).unwrap();
+        assert!(encoded.contains("access_token_expires_at = 1764603300"));
+        assert!(!encoded.contains("platform_key ="));
+    }
+
+    #[test]
+    fn large_pqc_ml_dsa_87_access_token_round_trips_in_credentials_toml() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ML-DSA-87","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            r#"{"sub":"33333333-3333-3333-3333-333333333333","scope":"inference batches files models:read profile offline_access"}"#,
+        );
+        let sig = URL_SAFE_NO_PAD.encode(vec![0x5au8; 4627]);
+        let pqc_jwt = format!("{header}.{payload}.{sig}");
+        assert!(pqc_jwt.len() > 6300);
+
+        let mut creds = Credentials::default();
+        creds.accounts.insert(
+            "default".to_string(),
+            Account {
+                display_name: "PQC User".to_string(),
+                auth_mode: Some("oauth".to_string()),
+                refresh_token: Some("dwr_compact_refresh_secret".to_string()),
+                access_token: Some(pqc_jwt.clone()),
+                access_token_expires_at: Some(1_900_000_000),
+                account_type: "personal".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let encoded = toml::to_string_pretty(&creds).unwrap();
+        let decoded: Credentials = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.accounts["default"].access_token.as_deref(),
+            Some(pqc_jwt.as_str())
+        );
+        assert_eq!(
+            decoded.accounts["default"].refresh_token.as_deref(),
+            Some("dwr_compact_refresh_secret")
+        );
     }
 }
