@@ -21,11 +21,10 @@ JSONL
 ### Check what models are available
 
 ```bash
-# Requires full login (browser flow) — see README for details
 dw models list
 ```
 
-If you're using API key auth, you can check available models on the [dashboard](https://app.doubleword.ai) or in the [docs](https://docs.doubleword.ai).
+Works with `dw login`, `dw login --device`, OIDC workload tokens, and API keys (falling back to `/v1/models` when `/admin/api/v1/models` is forbidden).
 
 ### Submit to multiple models
 
@@ -296,7 +295,7 @@ dw stream generated-batch.jsonl > results.jsonl
 
 6. **Process results** (agent writes code to parse the JSONL output).
 
-The entire flow works without a browser, without interactive prompts, and with machine-readable JSON output. The agent just needs a `DOUBLEWORD_API_KEY` environment variable or a prior `dw login --api-key`.
+The entire flow works without a browser, without interactive prompts, and with machine-readable JSON output. The agent can use an active OAuth session (`dw auth token`), an OIDC workload JWT or web-console API key via `DW_API_KEY`, or a prior `dw login --api-key`.
 
 ---
 

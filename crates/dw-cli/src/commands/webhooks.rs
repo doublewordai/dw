@@ -33,6 +33,22 @@ impl Displayable for WebhookResponse {
     }
 }
 
+fn webhook_user_id(account: &Account) -> &str {
+    if account.account_type == "organization"
+        && let Some(org_id) = account
+            .org_id
+            .as_deref()
+            .filter(|id| !id.is_empty() && *id != "unknown")
+    {
+        return org_id;
+    }
+    if account.user_id.is_empty() || account.user_id == "unknown" {
+        "current"
+    } else {
+        &account.user_id
+    }
+}
+
 pub async fn create(
     client: &DwClient,
     account: &Account,
@@ -49,7 +65,9 @@ pub async fn create(
         description: description.map(|d| d.to_string()),
     };
 
-    let response = client.create_webhook(&account.user_id, &request).await?;
+    let response = client
+        .create_webhook(webhook_user_id(account), &request)
+        .await?;
     eprintln!("Created webhook: {}", response.webhook.id);
     eprintln!("Signing secret: {}", response.secret);
     eprintln!("Save this secret — it won't be shown again.");
@@ -66,7 +84,7 @@ pub async fn list(
     account: &Account,
     format: OutputFormat,
 ) -> anyhow::Result<()> {
-    let webhooks = client.list_webhooks(&account.user_id).await?;
+    let webhooks = client.list_webhooks(webhook_user_id(account)).await?;
     print_list(&webhooks, format);
     Ok(())
 }
@@ -86,7 +104,9 @@ pub async fn delete(
             return Ok(());
         }
     }
-    client.delete_webhook(&account.user_id, webhook_id).await?;
+    client
+        .delete_webhook(webhook_user_id(account), webhook_id)
+        .await?;
     eprintln!("Deleted webhook {}.", webhook_id);
     Ok(())
 }
@@ -97,7 +117,7 @@ pub async fn rotate_secret(
     webhook_id: &str,
 ) -> anyhow::Result<()> {
     let response = client
-        .rotate_webhook_secret(&account.user_id, webhook_id)
+        .rotate_webhook_secret(webhook_user_id(account), webhook_id)
         .await?;
     eprintln!("Rotated secret for webhook {}.", webhook_id);
     eprintln!("New signing secret: {}", response.secret);

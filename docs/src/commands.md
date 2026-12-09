@@ -6,10 +6,13 @@ Full reference for all `dw` commands. Run `dw <command> --help` for details on a
 
 | Command | Description |
 |---------|-------------|
-| `dw login` | Authenticate via browser or API key |
-| `dw login --api-key <KEY>` | Headless authentication |
+| `dw login` | Authenticate via OAuth 2.0 browser flow |
+| `dw login --device` | Authenticate via RFC 8628 device flow |
+| `dw login --api-key <KEY>` | Store an API key or workload token |
 | `dw login --org <ORG>` | Login within an organization |
 | `dw login --as <NAME>` | Set a custom account name |
+| `dw auth token` | Print a fresh credential to stdout for harnesses |
+| `dw auth status` | Show account auth mode, org, and token expiry |
 | `dw logout` | Remove active account credentials |
 | `dw logout --all` | Remove all stored credentials |
 | `dw whoami` | Show authenticated user |
@@ -93,15 +96,7 @@ Full reference for all `dw` commands. Run `dw <command> --help` for details on a
 | `dw usage` | Show usage summary (tokens, cost, requests) |
 | `dw usage --since 2026-03-01` | Usage from a specific date |
 | `dw usage --since 2026-03-01 --until 2026-03-31` | Usage for a date range |
-| `dw requests` | List recent requests |
-
-## Keys
-
-| Command | Description |
-|---------|-------------|
-| `dw keys create --name <NAME>` | Create an API key |
-| `dw keys list` | List API keys (secrets masked) |
-| `dw keys delete <ID>` | Delete an API key |
+| `dw requests` | List recent requests for the current user or active org |
 
 ## Webhooks
 

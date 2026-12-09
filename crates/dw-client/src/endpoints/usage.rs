@@ -39,8 +39,8 @@ impl DwClient {
         self.send(request).await
     }
 
-    /// List recent requests with filtering and pagination.
-    /// Corresponds to `GET /admin/api/v1/requests` (requires platform key + RequestViewer role).
+    /// List recent requests for the current user (or active org) with filtering and pagination.
+    /// Corresponds to `GET /admin/api/v1/requests`.
     pub async fn list_requests(
         &self,
         params: &ListRequestsParams,

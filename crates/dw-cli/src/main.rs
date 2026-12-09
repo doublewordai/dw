@@ -7,7 +7,7 @@ mod output;
 use clap::Parser;
 use cli::{
     AccountCommands, AuthCommands, BatchCommands, Commands, ConfigCommands, ExampleCommands,
-    FileCommands, KeyCommands, ModelCommands, ProjectCommands, WebhookCommands,
+    FileCommands, ModelCommands, ProjectCommands, WebhookCommands,
 };
 use config::{ServerOverrides, build_client, load_config, load_credentials, resolve_account};
 use output::OutputFormat;
@@ -268,21 +268,38 @@ async fn run() -> anyhow::Result<()> {
 
         // --- Commands requiring authentication ---
         cmd => {
-            maybe_show_welcome(&credentials);
-            let (account_name, account) =
-                resolve_account(cli.account.as_deref(), &config, &credentials)
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
-            let account_name = account_name.to_string();
-            let mut account = account.clone();
+            if api_key_override.as_deref().is_none_or(str::is_empty) {
+                maybe_show_welcome(&credentials);
+            }
+            let (account_name, mut account) =
+                match resolve_account(cli.account.as_deref(), &config, &credentials) {
+                    Ok((account_name, account)) => {
+                        (Some(account_name.to_string()), account.clone())
+                    }
+                    Err(_)
+                        if cli.account.is_none()
+                            && api_key_override.as_deref().is_some_and(|k| !k.is_empty()) =>
+                    {
+                        (None, config::Account::default())
+                    }
+                    Err(e) => anyhow::bail!("{}", e),
+                };
             let token_provider = (account.auth_mode.as_deref() == Some("oauth")
-                && api_key_override.is_none())
+                && api_key_override.as_deref().is_none_or(str::is_empty))
             .then(|| {
-                Arc::new(OAuthTokenProvider::new(account_name.clone()))
-                    as Arc<dyn dw_client::TokenProvider>
-            });
-            if let Some(api_key) = api_key_override {
+                account_name.map(|name| {
+                    Arc::new(OAuthTokenProvider::new(name)) as Arc<dyn dw_client::TokenProvider>
+                })
+            })
+            .flatten();
+            if let Some(api_key) = api_key_override.filter(|k| !k.is_empty()) {
                 account.inference_key = Some(api_key.clone());
                 account.platform_key = Some(api_key);
+                if cli.account.is_none() {
+                    account.user_id.clear();
+                    account.account_type = "personal".to_string();
+                    account.org_id = None;
+                }
             }
             let client = build_client(&account, &config, &server_overrides, token_provider)?;
             let client_cfg = config.client.clone().unwrap_or_default();
@@ -409,18 +426,6 @@ async fn run() -> anyhow::Result<()> {
                 Commands::Requests(args) => {
                     commands::usage::list_requests(&client, &args, format).await
                 }
-
-                Commands::Keys(subcmd) => match subcmd {
-                    KeyCommands::Create { name, description } => {
-                        commands::keys::create(&client, &name, description.as_deref(), format).await
-                    }
-                    KeyCommands::List { limit, skip } => {
-                        commands::keys::list(&client, limit, skip, format).await
-                    }
-                    KeyCommands::Delete { id, yes } => {
-                        commands::keys::delete(&client, &id, yes).await
-                    }
-                },
 
                 Commands::Webhooks(subcmd) => match subcmd {
                     WebhookCommands::Create {

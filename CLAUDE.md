@@ -25,21 +25,21 @@ Two crates in a Cargo workspace:
 
 The CLI talks to two API surfaces:
 
-| Surface | Base URL | API Key | Endpoints |
-|---------|----------|---------|-----------|
-| AI | `api.doubleword.ai` | Realtime key | Files, batches, models, inference |
-| Admin | `app.doubleword.ai` | Platform key | Webhooks, whoami, orgs, API keys |
+| Surface | Base URL | Auth | Endpoints |
+|---------|----------|------|-----------|
+| AI | `api.doubleword.ai` | OAuth token / inference key | Files, batches, models (`/v1/models` fallback), inference |
+| Admin | `app.doubleword.ai` | OAuth token / platform key | Models, webhooks, whoami, orgs, usage, requests |
 
 The `DwClient` handles routing to the correct surface automatically.
 
 ## Auth Model
 
-- **Browser login** (`dw login`): Opens browser → SSO → server creates two external API keys (inference + platform) → redirects to CLI's localhost server with keys
-- **Headless login** (`dw login --api-key`): Stores an inference key directly (limited functionality)
+- **Browser login** (`dw login` / `dw login --org`): OAuth 2.0 Authorization Code + PKCE S256 flow via loopback callback; stores refresh token and short-lived access token with automatic refresh
+- **Device login** (`dw login --device`): RFC 8628 Device Authorization flow for SSH and remote interactive sessions
+- **Dynamic token helper** (`dw auth token` / `dw auth status`): Emits a fresh credential on stdout for coding harnesses and scripts
+- **Headless / CI credentials** (`--api-key` / `DW_API_KEY` / `dw login --api-key`): Accepts OIDC workload federation JWTs or API keys created in the web console (`app.doubleword.ai`)
 - **Credentials**: Stored in `~/.dw/credentials.toml` (0600 permissions)
 - **Accounts**: kubectl-style contexts. Account key = display name (what you see is what you type). `dw account switch`, `dw account rename`, `dw account remove` manage them. `--as` flag on login overrides the auto-generated name.
-
-External keys != hidden keys. External keys authenticate and scope paths. Hidden keys are static internal keys for billing attribution — managed automatically by the server.
 
 ## Key Commands
 
