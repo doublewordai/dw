@@ -46,6 +46,7 @@ async fn login_with_key(
             .ai_base_url(ai_base_url)
             .admin_base_url(config::oauth_base_url(None, config, base_url_override))
             .inference_key(api_key)
+            .platform_key(api_key)
             .build(),
     )?;
 
@@ -70,6 +71,7 @@ async fn login_with_key(
         email: "unknown".to_string(),
         api_key: api_key.to_string(),
         inference_key: Some(api_key.to_string()),
+        platform_key: Some(api_key.to_string()),
         ai_base_url: base_url_override.map(str::to_string),
         base_url: base_url_override.map(str::to_string),
         account_type: "personal".to_string(),
@@ -85,7 +87,7 @@ async fn login_with_key(
 
     eprintln!("Logged in with API key. Active account: default");
     eprintln!(
-        "Note: some commands (webhooks, whoami) require full login via `dw login` (browser flow)."
+        "Note: inference-only API keys cannot access admin endpoints (whoami, usage, requests, webhooks); use `dw login` or `dw login --device` for full OAuth access."
     );
     Ok(())
 }

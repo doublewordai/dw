@@ -57,7 +57,11 @@ cp target/release/dw ~/.local/bin/   # or anywhere in your PATH
 dw login
 ```
 
-Opens your browser for SSO authentication. On completion, the CLI stores an inference key and platform key locally — giving full access to every command.
+Opens your browser for OAuth 2.0 (PKCE) authentication. On remote machines or SSH sessions without a local browser, use the device authorization flow:
+
+```bash
+dw login --device
+```
 
 For org-scoped usage (shared billing, model access):
 
@@ -65,15 +69,17 @@ For org-scoped usage (shared billing, model access):
 dw login --org acme-corp
 ```
 
-### API key login (agents and CI)
+### Headless, CI, and agent credentials
 
-For AI agents, CI pipelines, and headless environments without a browser:
+For CI pipelines and headless workloads, use OIDC workload federation (passing the exchanged workload JWT via `DW_API_KEY` or `--api-key`) or create an API key in the web console at [app.doubleword.ai](https://app.doubleword.ai) > Settings > API Keys:
 
 ```bash
+export DW_API_KEY="<oidc-jwt-or-api-key>"
+# or store an API key locally:
 dw login --api-key "sk-your-inference-key"
 ```
 
-Create an inference key from [app.doubleword.ai](https://app.doubleword.ai) > Settings > API Keys. This gives access to files, batches, streaming, and real-time inference. Platform operations (models, webhooks, whoami) require the full `dw login` flow.
+For local coding agents and scripts running alongside an OAuth session, `dw auth token` prints a fresh access token to stdout (refreshing automatically when needed).
 
 ### Verify
 
@@ -123,14 +129,13 @@ dw stream batch.jsonl > results.jsonl
 | `dw files validate / prepare` (local, no API call) | Yes | Yes |
 | `dw examples *` (no auth needed) | Yes | Yes |
 | `dw config *` / `dw account *` (local) | Yes | Yes |
-| `dw models list / get` | Yes | — |
+| `dw models list / get` | Yes | Yes |
 | `dw whoami` | Yes | — |
-| `dw keys *` | Yes | — |
 | `dw webhooks *` | Yes | — |
 | `dw usage` | Yes | — |
-| `dw requests` | Yes | — (requires RequestViewer role) |
+| `dw requests` | Yes | — |
 
-A typical setup: you (the developer) run `dw login` to set up your account and browse models. Then create an API key with `dw keys create --name "my-bot"` and hand it to your agent or CI pipeline with `dw login --api-key`.
+A typical setup: run `dw login` (or `dw login --device` over SSH) to authenticate via OAuth, and let local agents or scripts invoke `dw auth token` dynamically. For CI and headless workloads, use OIDC workload federation (`DW_API_KEY` / `--api-key`) or create an API key in the web console at [app.doubleword.ai](https://app.doubleword.ai).
 
 ## Configuration
 
@@ -381,17 +386,16 @@ dw webhooks delete <webhook-id>
 dw webhooks rotate-secret <webhook-id>
 ```
 
-### API Keys
+### Usage & Requests
 
-Create and manage API keys for scripts, bots, and integrations.
+Inspect token usage, costs, and recent requests for your user account or active organization.
 
 ```bash
-dw keys create --name "my-bot"          # Create a key (secret shown once)
-dw keys list                            # List your keys (secrets masked)
-dw keys delete <key-id>                 # Revoke a key
+dw usage                                          # All-time usage summary by model
+dw usage --since 2026-03-01 --until 2026-03-31    # Date-filtered usage
+dw requests                                       # List recent requests for your user or active org
+dw requests --model Qwen3-30B --status 200        # Filter by model, HTTP status, batch, or dates
 ```
-
-Created keys are `realtime` purpose — use them with the OpenAI SDK or `dw login --api-key`.
 
 ### Examples
 

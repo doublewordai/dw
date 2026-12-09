@@ -1225,3 +1225,726 @@ account_type = "personal""#,
 
     server.verify().await;
 }
+
+#[tokio::test]
+async fn keys_subcommand_is_rejected_as_unrecognized() {
+    let home = TempDir::new().unwrap();
+    for args in [
+        &["keys"][..],
+        &["keys", "list"][..],
+        &["keys", "create", "--name", "ci"][..],
+        &["keys", "delete", "123", "--yes"][..],
+    ] {
+        let output = output_with_timeout(dw_command(home.path()).args(args), 5).await;
+        assert!(
+            !output.status.success(),
+            "expected `dw {:?}` to fail as unrecognized",
+            args
+        );
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unrecognized subcommand 'keys'"),
+            "unexpected stderr for {:?}: {stderr}",
+            args
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_works_for_personal_and_org_oauth_accounts_with_refresh() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_usage_personal",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_json(
+            "eyJ.usage.personal",
+            "dwr_usage_personal_rotated",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/usage"))
+        .and(wiremock::matchers::query_param(
+            "start_date",
+            "2026-03-01T00:00:00Z",
+        ))
+        .and(wiremock::matchers::query_param(
+            "end_date",
+            "2026-03-31T00:00:00Z",
+        ))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.usage.personal",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_input_tokens": 12500,
+            "total_output_tokens": 3400,
+            "total_request_count": 42,
+            "total_batch_count": 3,
+            "avg_requests_per_batch": 14.0,
+            "total_cost": "0.123450000",
+            "estimated_realtime_cost": "0.246900000",
+            "by_model": [{
+                "model": "Qwen3-30B",
+                "input_tokens": 12500,
+                "output_tokens": 3400,
+                "cost": "0.123450000",
+                "request_count": 42
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut org_token = token_json("eyJ.usage.org", "dwr_usage_org_rotated");
+    org_token["org_id"] = serde_json::json!(ORG_ID);
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_usage_org",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(org_token))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/usage"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.usage.org",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_input_tokens": 90000,
+            "total_output_tokens": 18000,
+            "total_request_count": 120,
+            "total_batch_count": 6,
+            "avg_requests_per_batch": 20.0,
+            "total_cost": "1.980000000",
+            "estimated_realtime_cost": "3.960000000",
+            "by_model": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Personal OAuth account
+    let personal_home = TempDir::new().unwrap();
+    write_account(
+        personal_home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+user_id = "{USER_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_usage_personal"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+    let personal_out = output_with_timeout(
+        dw_command(personal_home.path())
+            .args([
+                "usage",
+                "--since",
+                "2026-03-01",
+                "--until",
+                "2026-03-31",
+                "--output",
+                "json",
+                "--base-url",
+            ])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&personal_out);
+    let personal_usage: serde_json::Value = serde_json::from_slice(&personal_out.stdout).unwrap();
+    assert_eq!(personal_usage["total_request_count"], 42);
+    assert_eq!(personal_usage["by_model"][0]["model"], "Qwen3-30B");
+
+    // Org OAuth account
+    let org_home = TempDir::new().unwrap();
+    write_account(
+        org_home.path(),
+        &format!(
+            r#"display_name = "Acme Corp"
+user_id = "{ORG_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_usage_org"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+org_id = "{ORG_ID}"
+org_name = "Acme Corp"
+account_type = "organization""#,
+            server.uri()
+        ),
+    );
+    let org_out = output_with_timeout(
+        dw_command(org_home.path())
+            .args(["usage", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&org_out);
+    let org_usage: serde_json::Value = serde_json::from_slice(&org_out.stdout).unwrap();
+    assert_eq!(org_usage["total_request_count"], 120);
+    assert_eq!(org_usage["total_cost"], "1.980000000");
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn requests_works_for_oauth_account_with_refresh() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string(
+            "grant_type=refresh_token&client_id=dw-cli&refresh_token=dwr_requests",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(token_json("eyJ.requests.access", "dwr_requests_rotated")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/requests"))
+        .and(wiremock::matchers::query_param("limit", "5"))
+        .and(wiremock::matchers::query_param("skip", "0"))
+        .and(wiremock::matchers::query_param("model", "Qwen3-30B"))
+        .and(wiremock::matchers::query_param("status_code", "200"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.requests.access",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": 101,
+                "timestamp": "2026-12-09T10:00:00Z",
+                "method": "POST",
+                "uri": "/ai/v1/chat/completions",
+                "model": "Qwen3-30B",
+                "status_code": 200,
+                "duration_ms": 145,
+                "prompt_tokens": 120,
+                "completion_tokens": 80,
+                "total_tokens": 200,
+                "custom_id": "req-001"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_account(
+        home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+user_id = "{USER_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_requests"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+
+    let output = output_with_timeout(
+        dw_command(home.path())
+            .args([
+                "requests",
+                "--limit",
+                "5",
+                "--model",
+                "Qwen3-30B",
+                "--status",
+                "200",
+                "--output",
+                "json",
+                "--base-url",
+            ])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&output);
+    let entry: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(entry["id"], 101);
+    assert_eq!(entry["model"], "Qwen3-30B");
+    assert_eq!(entry["custom_id"], "req-001");
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn webhooks_crud_works_for_personal_and_org_oauth_accounts_with_refresh() {
+    let server = MockServer::start().await;
+
+    for (owner_id, initial_refresh, rotated_refresh, fresh_access, webhook_id) in [
+        (
+            USER_ID,
+            "dwr_wh_personal",
+            "dwr_wh_personal_rotated",
+            "eyJ.wh.personal",
+            "wh_personal_1",
+        ),
+        (
+            ORG_ID,
+            "dwr_wh_org",
+            "dwr_wh_org_rotated",
+            "eyJ.wh.org",
+            "wh_org_1",
+        ),
+    ] {
+        let mut refreshed = token_json(fresh_access, rotated_refresh);
+        refreshed["org_id"] = serde_json::json!(owner_id);
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string(format!(
+                "grant_type=refresh_token&client_id=dw-cli&refresh_token={initial_refresh}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(refreshed))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let collection_path = format!("/admin/api/v1/users/{owner_id}/webhooks");
+        let item_path = format!("{collection_path}/{webhook_id}");
+        let rotate_path = format!("{item_path}/rotate-secret");
+        let expected_auth = format!("Bearer {fresh_access}");
+
+        let webhook_json = serde_json::json!({
+            "id": webhook_id,
+            "user_id": owner_id,
+            "url": "https://example.com/hook",
+            "enabled": true,
+            "event_types": ["batch.completed", "batch.failed"],
+            "description": "Batch completion hook",
+            "created_at": "2026-12-09T10:00:00Z",
+            "updated_at": "2026-12-09T10:00:00Z"
+        });
+        let mut with_initial_secret = webhook_json.clone();
+        with_initial_secret["secret"] = serde_json::json!("whsec_initial");
+        let mut with_rotated_secret = webhook_json.clone();
+        with_rotated_secret["secret"] = serde_json::json!("whsec_rotated");
+
+        Mock::given(method("POST"))
+            .and(path(collection_path.clone()))
+            .and(wiremock::matchers::header(
+                "authorization",
+                expected_auth.as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(with_initial_secret))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(collection_path))
+            .and(wiremock::matchers::header(
+                "authorization",
+                expected_auth.as_str(),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([webhook_json])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(rotate_path))
+            .and(wiremock::matchers::header(
+                "authorization",
+                expected_auth.as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(with_rotated_secret))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path(item_path))
+            .and(wiremock::matchers::header(
+                "authorization",
+                expected_auth.as_str(),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    // 1. Personal OAuth account (refreshes on first command, reuses cached fresh token on subsequent commands)
+    let personal_home = TempDir::new().unwrap();
+    write_account(
+        personal_home.path(),
+        &format!(
+            r#"display_name = "Jane Example"
+user_id = "{USER_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_wh_personal"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+account_type = "personal""#,
+            server.uri()
+        ),
+    );
+
+    let created = output_with_timeout(
+        dw_command(personal_home.path())
+            .args([
+                "webhooks",
+                "create",
+                "--url",
+                "https://example.com/hook",
+                "--events",
+                "batch.completed,batch.failed",
+                "--description",
+                "Batch completion hook",
+                "--output",
+                "json",
+                "--base-url",
+            ])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&created);
+    let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(created_json["id"], "wh_personal_1");
+    assert!(
+        String::from_utf8_lossy(&created.stderr).contains("whsec_initial"),
+        "expected initial signing secret on stderr"
+    );
+
+    let listed = output_with_timeout(
+        dw_command(personal_home.path())
+            .args(["webhooks", "list", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&listed);
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["id"], "wh_personal_1");
+
+    let rotated = output_with_timeout(
+        dw_command(personal_home.path())
+            .args(["webhooks", "rotate-secret", "wh_personal_1", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&rotated);
+    assert!(
+        String::from_utf8_lossy(&rotated.stderr).contains("whsec_rotated"),
+        "expected rotated signing secret on stderr"
+    );
+
+    let deleted = output_with_timeout(
+        dw_command(personal_home.path())
+            .args(["webhooks", "delete", "wh_personal_1", "--yes", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&deleted);
+
+    let personal_creds =
+        std::fs::read_to_string(personal_home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(personal_creds.contains("refresh_token = \"dwr_wh_personal_rotated\""));
+
+    // 2. Organization OAuth account (hits /admin/api/v1/users/{ORG_ID}/webhooks*)
+    let org_home = TempDir::new().unwrap();
+    write_account(
+        org_home.path(),
+        &format!(
+            r#"display_name = "Acme Corp"
+user_id = "{ORG_ID}"
+email = "jane@example.com"
+auth_mode = "oauth"
+refresh_token = "dwr_wh_org"
+access_token = "eyJ.expired"
+access_token_expires_at = 1
+oauth_client_id = "dw-cli"
+base_url = "{}"
+org_id = "{ORG_ID}"
+org_name = "Acme Corp"
+account_type = "organization""#,
+            server.uri()
+        ),
+    );
+
+    let created = output_with_timeout(
+        dw_command(org_home.path())
+            .args([
+                "webhooks",
+                "create",
+                "--url",
+                "https://example.com/hook",
+                "--events",
+                "batch.completed,batch.failed",
+                "--output",
+                "json",
+                "--base-url",
+            ])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&created);
+    let created_json: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(created_json["id"], "wh_org_1");
+    assert_eq!(created_json["user_id"], ORG_ID);
+
+    let listed = output_with_timeout(
+        dw_command(org_home.path())
+            .args(["webhooks", "list", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&listed);
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["id"], "wh_org_1");
+
+    let rotated = output_with_timeout(
+        dw_command(org_home.path())
+            .args(["webhooks", "rotate-secret", "wh_org_1", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&rotated);
+    assert!(String::from_utf8_lossy(&rotated.stderr).contains("whsec_rotated"));
+
+    let deleted = output_with_timeout(
+        dw_command(org_home.path())
+            .args(["webhooks", "delete", "wh_org_1", "--yes", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&deleted);
+
+    let org_creds = std::fs::read_to_string(org_home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(org_creds.contains("refresh_token = \"dwr_wh_org_rotated\""));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn webhooks_use_current_for_api_key_login_and_jwt_override() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/files"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.stored.token",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [],
+            "has_more": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/users/current/webhooks"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.stored.token",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "wh_current_1",
+                "user_id": USER_ID,
+                "url": "https://example.com/current",
+                "enabled": true,
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z"
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/users/current/webhooks"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.env.override",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "wh_override_1",
+                "user_id": USER_ID,
+                "url": "https://example.com/override",
+                "enabled": true,
+                "created_at": "2026-12-09T10:00:00Z",
+                "updated_at": "2026-12-09T10:00:00Z"
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. `dw login --api-key` stores platform_key alongside inference_key and maps user_id="unknown" -> "current"
+    let home = TempDir::new().unwrap();
+    let login = output_with_timeout(
+        dw_command(home.path())
+            .args(["login", "--api-key", "eyJ.stored.token", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&login);
+    let credentials = std::fs::read_to_string(home.path().join(".dw/credentials.toml")).unwrap();
+    assert!(credentials.contains("platform_key = \"eyJ.stored.token\""));
+    assert!(credentials.contains("inference_key = \"eyJ.stored.token\""));
+
+    let listed = output_with_timeout(
+        dw_command(home.path())
+            .args(["webhooks", "list", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&listed);
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["id"], "wh_current_1");
+
+    // 2. Clean environment (no credentials.toml) with DW_API_KEY also resolves to "current"
+    let empty_home = TempDir::new().unwrap();
+    let override_listed = output_with_timeout(
+        dw_command(empty_home.path())
+            .env("DW_API_KEY", "eyJ.env.override")
+            .args(["webhooks", "list", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&override_listed);
+    let override_json: serde_json::Value = serde_json::from_slice(&override_listed.stdout).unwrap();
+    assert_eq!(override_json["id"], "wh_override_1");
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn models_list_and_get_fall_back_to_v1_models_on_admin_403() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/admin/api/v1/models"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.oidc.workload",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "Forbidden",
+            "message": "OIDC workload tokens cannot access admin routes"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer eyJ.oidc.workload",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8",
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": "doubleword"
+                },
+                {
+                    "id": "Qwen/Qwen3-235B-A22B-FP8",
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": "doubleword"
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let home = TempDir::new().unwrap();
+
+    // 1. `dw models list` falls back to /v1/models on 403 from /admin/api/v1/models
+    let list_out = output_with_timeout(
+        dw_command(home.path())
+            .env("DW_API_KEY", "eyJ.oidc.workload")
+            .args(["models", "list", "--output", "json", "--base-url"])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&list_out);
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["alias"], "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8");
+    assert_eq!(lines[0]["model_name"], "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8");
+    assert_eq!(lines[1]["alias"], "Qwen/Qwen3-235B-A22B-FP8");
+
+    // 2. `dw models get <alias>` (case-insensitive) also works via the fallback
+    let get_out = output_with_timeout(
+        dw_command(home.path())
+            .env("DW_API_KEY", "eyJ.oidc.workload")
+            .args([
+                "models",
+                "get",
+                "qwen/qwen3-vl-30b-a3b-instruct-fp8",
+                "--output",
+                "json",
+                "--base-url",
+            ])
+            .arg(server.uri()),
+        10,
+    )
+    .await;
+    assert_success(&get_out);
+    let model_json: serde_json::Value = serde_json::from_slice(&get_out.stdout).unwrap();
+    assert_eq!(model_json["alias"], "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8");
+    assert_eq!(
+        model_json["model_name"],
+        "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8"
+    );
+
+    server.verify().await;
+}

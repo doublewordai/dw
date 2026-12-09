@@ -28,6 +28,6 @@
 
 - [Command Reference](commands.md)
 - [Accounts & Configuration](accounts.md)
-- [API Keys & Webhooks](keys-webhooks.md)
+- [Webhooks](keys-webhooks.md)
 - [Usage & Analytics](usage.md)
 - [Global Flags](global-flags.md)

@@ -32,11 +32,11 @@ dw files list
 
 ## 2. Configure Server and Credentials
 
-The browser login flow (`dw login`) isn't wired up yet, so we configure
-credentials manually. You need two API keys:
+Authenticate via OAuth (`dw login` or `dw login --device`), or configure headless credentials using OIDC workload federation (`DW_API_KEY` / `--api-key`) or an API key created in the web console (`app.doubleword.ai`).
 
-- **Inference key** — for files, batches, streaming, real-time inference (`/v1/*`)
-- **Platform key** — for models, webhooks, whoami (`/admin/api/v1/*`)
+If testing with static keys in `~/.dw/credentials.toml`:
+- **Inference key** — for files, batches, streaming, real-time inference, and `/v1/models` fallback (`/v1/*`)
+- **Platform key / OAuth token** — for rich model metadata, webhooks, usage, requests, and whoami (`/admin/api/v1/*`)
 
 ### Point at the right server
 
@@ -111,9 +111,7 @@ If `dw whoami` works, both keys are configured correctly.
 
 ### Alternative: inference-only testing
 
-If you only have an inference key, you can use `dw login --api-key` and
-skip the manual credential setup. This gives you files, batches,
-streaming, and real-time inference — but not models, whoami, or webhooks:
+If you only have an inference API key (created in the web console) or an OIDC workload JWT, you can pass `DW_API_KEY` / `--api-key` or use `dw login --api-key` and skip manual credential setup. This gives you files, batches, streaming, real-time inference, and model listing (via `/v1/models` fallback) — while admin endpoints (`whoami`, `usage`, `requests`, `webhooks`) require OAuth login (`dw login` / `dw login --device`):
 
 ```bash
 dw login --api-key "sk-your-inference-key"
@@ -544,13 +542,12 @@ rm -rf synthetic-data-generation/
 # dw logout --all
 ```
 
-## Known Limitations (v0.1.0)
+## Known Limitations
 
-- `dw login` (browser flow) requires the control-layer callback endpoint — not yet built
-- With `--api-key` login (inference key only), these commands are unavailable:
-  - `dw whoami` (requires platform key)
-  - `dw models list / get` (requires platform key)
-  - `dw webhooks *` (requires platform key)
+- With an inference-only `--api-key` (or OIDC workload JWT without admin access), admin commands are unavailable (`dw models list / get` falls back to `/v1/models`):
+  - `dw whoami`
+  - `dw usage` and `dw requests`
+  - `dw webhooks *`
 - `dw realtime` streaming parses the full SSE body at once (not true incremental streaming yet)
 - `dw examples clone` requires network access to GitHub
 - Batches list doesn't yet have cursor pagination (files list does)

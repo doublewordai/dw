@@ -28,7 +28,7 @@ dw requests
 
 Lists recent requests with model, status, latency, and token counts.
 
-> **Note:** `dw requests` requires the RequestViewer role and a platform key (browser login). It is not available with `dw login --api-key`.
+> **Note:** `dw requests` returns recent requests for your user account or active organization and requires OAuth authentication (`dw login` / `dw login --device`). It is not available with an inference-only API key.
 
 ### Filtering
 

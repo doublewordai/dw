@@ -1,36 +1,8 @@
-# API Keys & Webhooks
-
-## API Keys
-
-Create and manage API keys for programmatic access.
-
-### Create a Key
-
-```bash
-dw keys create --name "ci-pipeline"
-dw keys create --name "my-agent" --description "Used by the research agent"
-```
-
-The key secret is shown once at creation time. Store it securely.
-
-### List Keys
-
-```bash
-dw keys list
-```
-
-Secrets are masked in the output. Only metadata (name, ID, creation date) is shown.
-
-### Delete a Key
-
-```bash
-dw keys delete <key-id>
-dw keys delete <key-id> --yes  # Skip confirmation
-```
-
-## Webhooks
+# Webhooks
 
 Webhooks notify your endpoints when batch events occur.
+
+> **Headless & CI credentials:** API keys are managed in the web console at [app.doubleword.ai](https://app.doubleword.ai). For automated pipelines and headless workloads, prefer OIDC workload federation (`DW_API_KEY` / `--api-key`) or `dw auth token` for local coding agents.
 
 ### Create a Webhook
 
