@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.27](https://github.com/doublewordai/dw/compare/v0.1.26...v0.1.27) (2026-12-09)
+
+
+### Features
+
+* **cli:** remove dw keys and support OAuth and workload tokens across commands ([#76](https://github.com/doublewordai/dw/issues/76)) ([4b8aa78](https://github.com/doublewordai/dw/commit/4b8aa78d3bafa31634f74c3f9b0d539a87de3d23))
+
 ## [0.1.26](https://github.com/doublewordai/dw/compare/v0.1.25...v0.1.26) (2026-12-07)
 
 
